@@ -48,4 +48,6 @@ window.usageApp = {
   setActivityMonitoring: (enabled) => invoke("set_activity_monitoring", { enabled }),
   setLaunchAtLogin: (enabled) => invoke("set_launch_at_login", { enabled }),
   setProviderHidden: (provider, hidden) => invoke("set_provider_hidden", { provider, hidden }),
+  setTaskbarProvider: (provider) => invoke("set_taskbar_provider", { provider }),
+  onPreferencesChanged: (callback) => window.__TAURI__.event.listen("usage-preferences-changed", callback),
 };

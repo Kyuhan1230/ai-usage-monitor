@@ -6,8 +6,29 @@ pub struct TrayUsage {
     pub stale: bool,
 }
 
-pub fn select_codex_usage(codex: Option<&Value>, hidden: &[String]) -> TrayUsage {
-    select_usage(codex, None, hidden)
+pub fn select_taskbar_usage(
+    codex: Option<&Value>,
+    claude: Option<&Value>,
+    hidden: &[String],
+    preferred: &str,
+) -> Vec<(&'static str, TrayUsage)> {
+    let order = if preferred == "claude" {
+        ["claude", "codex"]
+    } else {
+        ["codex", "claude"]
+    };
+    order
+        .into_iter()
+        .filter(|provider| !hidden.iter().any(|name| name == provider))
+        .map(|provider| {
+            let usage = if provider == "codex" {
+                select_usage(codex, None, hidden)
+            } else {
+                select_usage(None, claude, hidden)
+            };
+            (provider, usage)
+        })
+        .collect()
 }
 
 pub fn select_usage(codex: Option<&Value>, claude: Option<&Value>, hidden: &[String]) -> TrayUsage {
@@ -155,14 +176,36 @@ mod tests {
     }
 
     #[test]
-    fn codex_taskbar_does_not_show_claude_values_when_codex_is_missing_or_hidden() {
-        let codex = json!({"parse_status":"ok", "limits":[{"remaining_percent":79}]});
-        assert_eq!(select_codex_usage(Some(&codex), &[]).percent, Some(79));
-        assert_eq!(select_codex_usage(None, &[]).percent, None);
-        assert_eq!(
-            select_codex_usage(Some(&codex), &["codex".into()]).percent,
-            None
+    fn taskbar_shows_both_visible_providers_in_the_saved_order() {
+        let codex = json!({"parse_status":"ok", "limits":[{"remaining_percent":22}]});
+        let claude = json!({"parse_status":"ok", "limits":[{"remaining_percent":81}]});
+        let values = select_taskbar_usage(Some(&codex), Some(&claude), &[], "claude");
+        assert_eq!(values.len(), 2);
+        assert_eq!((values[0].0, values[0].1.percent), ("claude", Some(81)));
+        assert_eq!((values[1].0, values[1].1.percent), ("codex", Some(22)));
+        let values = select_taskbar_usage(Some(&codex), Some(&claude), &[], "codex");
+        assert_eq!((values[0].0, values[0].1.percent), ("codex", Some(22)));
+        assert_eq!((values[1].0, values[1].1.percent), ("claude", Some(81)));
+    }
+
+    #[test]
+    fn taskbar_keeps_missing_and_full_values_distinct_and_respects_visibility() {
+        let codex = json!({"parse_status":"ok", "limits":[{"remaining_percent":100}]});
+        let claude = json!({"parse_status":"ok", "limits":[{"remaining_percent":81}]});
+        let values = select_taskbar_usage(Some(&codex), None, &[], "codex");
+        assert_eq!(values.len(), 2);
+        assert_eq!((values[0].0, values[0].1.percent), ("codex", Some(100)));
+        assert_eq!((values[1].0, values[1].1.percent), ("claude", None));
+        let values = select_taskbar_usage(Some(&codex), Some(&claude), &["codex".into()], "codex");
+        assert_eq!(values.len(), 1);
+        assert_eq!((values[0].0, values[0].1.percent), ("claude", Some(81)));
+        let values = select_taskbar_usage(
+            Some(&codex),
+            Some(&claude),
+            &["codex".into(), "claude".into()],
+            "codex",
         );
+        assert!(values.is_empty());
     }
 
     #[test]

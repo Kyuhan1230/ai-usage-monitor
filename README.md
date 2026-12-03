@@ -5,7 +5,7 @@
 <h1 align="center">Codex Claude Usage</h1>
 
 <p align="center">
-  <strong>See your Codex limit in the Windows taskbar and check Codex and Claude Code together in a compact window.</strong><br>
+  <strong>See your Codex and Claude limits in the Windows taskbar and choose which tools appear in a compact window.</strong><br>
   View remaining quota and reset times at a glance. With enough local history, see whether your limit may run out before it resets.
 </p>
 
@@ -97,7 +97,9 @@ See [PRIVACY.md](docs/PRIVACY.md) for the complete data and network inventory.
 
 ## Screens
 
-The taskbar widget shows the lowest remaining Codex limit on the primary monitor's horizontal taskbar. Hover over the tray icon to see Codex and Claude limits. Stale values and failed refreshes are indicated.
+Use the checkboxes at the top of the compact view to show Codex, Claude, or both. Hiding a tool keeps its login and history; it also excludes the tool from the app's display and refreshes until it is shown again.
+
+The widget on the primary monitor's horizontal taskbar shows the lowest remaining limit for each visible tool. When both are shown, they appear side by side; Setup lets you choose their order. When only one is shown, it uses the full widget size. Hover over the tray icon to see the visible tools' limits. Stale values and failed refreshes are indicated.
 
 <table>
   <tr>

@@ -9,6 +9,17 @@
 
   const EN = {
     "사용량 요약": "Usage overview",
+    "표시할 도구": "Tools to show",
+    "표시": "Show",
+    "표시할 도구가 없습니다.": "No tools selected.",
+    "위에서 표시할 도구를 선택하세요.": "Select the tools to show above.",
+    "표시 설정을 저장하지 못했습니다.": "Could not save display settings.",
+    "표시 상태를 새로고침하지 못했습니다.": "Could not refresh display settings.",
+    "작업표시줄 표시 순서": "Taskbar display order",
+    "두 도구를 표시할 때 먼저 보일 도구를 선택합니다.": "Choose which tool appears first when both are shown.",
+    "작업표시줄에 먼저 표시할 도구": "First tool shown on the taskbar",
+    "작업표시줄 표시 설정을 저장했습니다.": "Taskbar display setting saved.",
+    "작업표시줄 표시 설정을 저장하지 못했습니다.": "Could not save the taskbar display setting.",
     "확인 중": "Checking",
     "5시간": "5 hours",
     "세션": "Session",

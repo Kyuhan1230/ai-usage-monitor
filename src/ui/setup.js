@@ -18,7 +18,6 @@ const codexButton = document.getElementById("codex-login");
 const claudeButton = document.getElementById("claude-auth");
 const claudeVisibilityButton = document.getElementById("claude-visibility");
 const claudeVisibilityDetail = document.getElementById("claude-visibility-detail");
-const codexVisibilityCard = document.getElementById("codex-visibility-card");
 const codexVisibilityButton = document.getElementById("codex-visibility");
 const codexVisibilityDetail = document.getElementById("codex-visibility-detail");
 const actionMessage = document.getElementById("action-message");
@@ -36,6 +35,7 @@ const setupSummary = document.getElementById("setup-summary");
 const providerSelectionStatus = document.getElementById("provider-selection-status");
 const themeSelect = document.getElementById("theme-select");
 const languageSelect = document.getElementById("language-select");
+const taskbarProviderSelect = document.getElementById("taskbar-provider-select");
 
 let latestSnapshot = null;
 let latestView = null;
@@ -277,6 +277,7 @@ function render(snapshot) {
     ? "첫 설정을 마치고 사용량 화면을 엽니다."
     : latestView.incompleteMessage;
   renderVisibility(snapshot);
+  taskbarProviderSelect.value = snapshot.taskbarProvider === "claude" ? "claude" : "codex";
   completeButton.hidden = Boolean(setup.onboardingComplete);
   laterButton.hidden = Boolean(setup.onboardingComplete);
 }
@@ -295,7 +296,6 @@ function renderVisibility(snapshot) {
   );
 
   const codexHidden = hidden.includes("codex");
-  codexVisibilityCard.hidden = !codexHidden && !latestView.claudeSectionExpanded;
   codexVisibilityButton.textContent = codexHidden ? "다시 표시" : "이 앱에서 숨기기";
   setStatus(
     codexVisibilityDetail,
@@ -307,7 +307,8 @@ function renderVisibility(snapshot) {
 }
 
 async function toggleProviderVisibility(provider, button) {
-  const hidden = button.textContent !== "다시 표시";
+  const hidden = !(latestSnapshot && Array.isArray(latestSnapshot.hiddenProviders)
+    && latestSnapshot.hiddenProviders.includes(provider));
   button.disabled = true;
   actionMessage.dataset.kind = "progress";
   try {
@@ -456,6 +457,31 @@ claudeOnlyButton.addEventListener("click", chooseClaudeOnly);
 codexAddButton.addEventListener("click", chooseCodex);
 claudeVisibilityButton.addEventListener("click", () => toggleProviderVisibility("claude", claudeVisibilityButton));
 codexVisibilityButton.addEventListener("click", () => toggleProviderVisibility("codex", codexVisibilityButton));
+taskbarProviderSelect.addEventListener("change", async () => {
+  taskbarProviderSelect.disabled = true;
+  try {
+    const provider = await window.usageApp.setTaskbarProvider(taskbarProviderSelect.value);
+    if (latestSnapshot) latestSnapshot.taskbarProvider = provider;
+    actionMessage.dataset.kind = "ok";
+    actionMessage.textContent = "작업표시줄 표시 설정을 저장했습니다.";
+  } catch (_error) {
+    taskbarProviderSelect.value = latestSnapshot && latestSnapshot.taskbarProvider === "claude" ? "claude" : "codex";
+    actionMessage.dataset.kind = "error";
+    actionMessage.textContent = "작업표시줄 표시 설정을 저장하지 못했습니다.";
+  } finally {
+    taskbarProviderSelect.disabled = false;
+  }
+});
+window.usageApp.onPreferencesChanged(async () => {
+  if (!latestSnapshot) return;
+  const snapshot = await window.usageApp.snapshot();
+  latestSnapshot.hiddenProviders = snapshot.hiddenProviders;
+  latestSnapshot.taskbarProvider = snapshot.taskbarProvider;
+  renderVisibility(latestSnapshot);
+  if (!taskbarProviderSelect.disabled) {
+    taskbarProviderSelect.value = snapshot.taskbarProvider === "claude" ? "claude" : "codex";
+  }
+}).catch(() => {});
 document.getElementById("open-details").addEventListener("click", () => window.usageApp.openDetails());
 launchAtLogin.addEventListener("change", async () => {
   await window.usageApp.setLaunchAtLogin(launchAtLogin.checked);

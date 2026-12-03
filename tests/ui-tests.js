@@ -31,7 +31,7 @@ const tauriConfig = JSON.parse(fs.readFileSync(path.join(root, "src-tauri", "tau
 const tauriCiConfig = JSON.parse(fs.readFileSync(path.join(root, "src-tauri", "tauri.ci.conf.json"), "utf8"));
 const cargoToml = fs.readFileSync(path.join(root, "src-tauri", "Cargo.toml"), "utf8");
 const capabilities = JSON.parse(fs.readFileSync(path.join(root, "src-tauri", "capabilities", "default.json"), "utf8"));
-assert.strictEqual(packageJson.version, "1.2.15");
+assert.strictEqual(packageJson.version, "1.2.16");
 assert.strictEqual(packageJson.productName, "Codex Claude Usage");
 assert.strictEqual(tauriConfig.version, packageJson.version);
 // Cargo.toml 버전은 앱이 스스로 보고하는 버전에 섞여 들어간다.
@@ -77,7 +77,9 @@ const trackedSource = [
   ...fs.readdirSync(path.join(root, "src-tauri", "src")).map((name) => path.join(root, "src-tauri", "src", name)),
   ...fs.readdirSync(ui).map((name) => path.join(ui, name)),
 ].filter((filePath) => fs.statSync(filePath).isFile()).map((filePath) => fs.readFileSync(filePath, "utf8")).join("\n");
-assert(!/0\.0\.0\.0|127\.0\.0\.1|localhost:\d+|http\.createServer|\.listen\s*\(/i.test(trackedSource));
+// Tauri 이벤트 구독은 네트워크 포트를 열지 않는다. 다른 listen 호출은 계속 차단한다.
+const networkScanSource = trackedSource.replace(/\bwindow\.__TAURI__\.event\.listen\s*\(/g, "tauriEventListen(");
+assert(!/0\.0\.0\.0|127\.0\.0\.1|localhost:\d+|http\.createServer|\.listen\s*\(/i.test(networkScanSource));
 assert(!/setInterval\([^,]+,\s*60000\)/.test(trackedSource));
 assert.deepStrictEqual(
   [...new Set(trackedSource.match(/https?:\/\/[^"\s]+/g) || [])].sort(),
@@ -600,18 +602,19 @@ async function testTaskbarQuotaColors() {
     };
   };
   const label = { textContent: '', title: '', classList: classes() };
-  const body = { classList: classes() };
-  let response = { percent: 16, stale: false, light: true, tooltip: 'usage' };
+  const elements = { 'codex-value': label, 'claude-value': { classList: classes() }, 'codex-entry': {}, 'claude-entry': {}, 'empty-value': {} };
+  const body = { classList: classes(), appendChild() {} };
+  let response = { providers: [{ provider: 'codex', percent: 16, stale: false, tooltip: 'usage' }], light: true };
   let fail = false;
   const context = {
-    document: { getElementById: () => label, body },
-    window: { __TAURI__: { core: { invoke: async () => { if (fail) throw new Error('offline'); return response; } } } },
+    document: { getElementById: (id) => elements[id], body },
+    window: { __TAURI__: { core: { invoke: async () => { if (fail) throw new Error('offline'); return response; } }, event: { listen: async () => {} } } },
     setInterval() {},
   };
   vm.createContext(context);
   vm.runInContext(fs.readFileSync(path.join(ui, 'taskbar.js'), 'utf8'), context);
   const check = async (percent, expected, stale = false) => {
-    response = { percent, stale, light: false, tooltip: 'usage' };
+    response = { providers: [{ provider: 'codex', percent, stale, tooltip: 'usage' }], light: false };
     fail = false;
     await context.refresh();
     assert.strictEqual(label.textContent, percent == null ? '--%' : `${percent}%`);

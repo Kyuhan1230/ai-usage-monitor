@@ -33,6 +33,9 @@ jobs:
       - name: Run Rust and UI tests
         run: npm test
 
+      - name: Verify taskbar layout with simulated data
+        run: npm run test:taskbar-layout
+
       - name: Build Tauri NSIS installer
         run: npm run dist:ci
 

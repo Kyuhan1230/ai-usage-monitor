@@ -1,0 +1,161 @@
+#!/usr/bin/env node
+"use strict";
+
+const assert = require("assert");
+const fs = require("fs");
+const path = require("path");
+const vm = require("vm");
+
+const ui = path.join(__dirname, "..", "src", "ui");
+const html = fs.readFileSync(path.join(ui, "compact.html"), "utf8");
+const ids = [...html.matchAll(/\bid="([^"]+)"/g)].map((match) => match[1]);
+
+function element() {
+  return {
+    dataset: {}, style: { setProperty() {} }, listeners: {},
+    addEventListener(type, handler) { this.listeners[type] = handler; },
+    setAttribute() {}, removeAttribute() {},
+  };
+}
+
+async function main() {
+  const elements = Object.fromEntries(ids.map((id) => [id, element()]));
+  assert(elements["show-codex"] && elements["show-claude"], "요약 화면에서 두 도구를 직접 켜고 끌 수 있어야 합니다.");
+  const cards = { codex: element(), claude: element() };
+  const snapshot = {
+    hiddenProviders: [],
+    providers: { codex: { authState: "authenticated" }, claude: { authState: "unauthenticated" } },
+    codex: { connected: true, ageMs: 0, status: null, limits: {} },
+    claude: { connected: true, ageMs: 1000, status: null, limits: {} },
+    capture: { codexFreshnessMs: 600000, claudeFreshnessMs: 600000 },
+    analytics: null,
+    window: { alwaysOnTop: false, opacity: 0.96 },
+  };
+  let failWrite = false;
+  let failSnapshot = false;
+  const app = {
+    snapshot: async () => { if (failSnapshot) throw new Error("snapshot failed"); return snapshot; },
+    onPreferencesChanged: async () => {},
+    setProviderHidden: async (provider, hidden) => {
+      if (failWrite) throw new Error("write failed");
+      snapshot.hiddenProviders = snapshot.hiddenProviders.filter((name) => name !== provider);
+      if (hidden) snapshot.hiddenProviders.push(provider);
+      return snapshot.hiddenProviders;
+    },
+  };
+  const document = {
+    getElementById: (id) => elements[id],
+    querySelector: (selector) => cards[selector.match(/data-tool="(codex|claude)"/)[1]],
+  };
+  const context = {
+    document, setInterval() {}, clearInterval() {}, setTimeout, clearTimeout,
+    window: {
+      usageApp: app,
+      usageProviderView: require(path.join(ui, "provider-view.js")),
+      usageStatusHealth: require(path.join(ui, "status-health.js")),
+    },
+  };
+  vm.runInNewContext(fs.readFileSync(path.join(ui, "compact.js"), "utf8"), context);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.strictEqual(elements["show-codex"].checked, true);
+  assert.strictEqual(elements["show-claude"].checked, true);
+  assert.strictEqual(cards.claude.hidden, false);
+
+  elements["show-claude"].checked = false;
+  await elements["show-claude"].listeners.change();
+  assert.deepStrictEqual(snapshot.hiddenProviders, ["claude"]);
+  assert.strictEqual(cards.claude.hidden, true, "Claude를 끄면 요약 카드가 즉시 사라져야 합니다.");
+  assert.strictEqual(cards.codex.hidden, false);
+  assert.strictEqual(elements.meters.dataset.providerCount, "1");
+
+  elements["show-claude"].checked = true;
+  await elements["show-claude"].listeners.change();
+  assert.deepStrictEqual(snapshot.hiddenProviders, []);
+  assert.strictEqual(cards.claude.hidden, false, "다시 켜면 저장된 Claude 사용량이 돌아와야 합니다.");
+
+  failWrite = true;
+  elements["show-claude"].checked = false;
+  await elements["show-claude"].listeners.change();
+  assert.strictEqual(elements["show-claude"].checked, true, "저장 실패 시 실제 설정으로 되돌려야 합니다.");
+  assert.strictEqual(cards.claude.hidden, false);
+  assert(elements["provider-visibility-message"].textContent, "저장 실패를 알려야 합니다.");
+  failSnapshot = true;
+  elements["show-claude"].checked = false;
+  await elements["show-claude"].listeners.change();
+  assert.strictEqual(elements["show-claude"].checked, true, "상태 확인까지 실패해도 선택을 되돌려야 합니다.");
+  assert.strictEqual(elements["show-claude"].disabled, false);
+  failSnapshot = false;
+
+  function classes() {
+    const values = new Set();
+    return {
+      toggle(name, enabled) { if (enabled) values.add(name); else values.delete(name); },
+      contains(name) { return values.has(name); },
+    };
+  }
+  const taskbarElements = Object.fromEntries([
+    "usage", "codex-icon", "claude-icon", "codex-entry", "claude-entry",
+    "codex-value", "claude-value", "empty-value",
+  ].map((id) => [id, element()]));
+  for (const [id, item] of Object.entries(taskbarElements)) {
+    item.id = id;
+    item.classList = classes();
+    item.toggleAttribute = (name, enabled) => { item[name] = enabled; };
+  }
+  const body = { classList: classes(), order: [], appendChild(item) { this.order.push(item.id); } };
+  let usage = { providers: [
+    { provider: "codex", percent: 22, stale: false, tooltip: "Codex" },
+    { provider: "claude", percent: 5, stale: false, tooltip: "Claude" },
+  ], light: true };
+  let preferencesChanged;
+  const taskbarContext = {
+    document: {
+      getElementById: (id) => taskbarElements[id],
+      body,
+    },
+    window: { __TAURI__: {
+      core: { invoke: async () => usage },
+      event: { listen: async (_name, callback) => { preferencesChanged = callback; } },
+    } },
+    setInterval() {},
+  };
+  vm.runInNewContext(fs.readFileSync(path.join(ui, "taskbar.js"), "utf8"), taskbarContext);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.strictEqual(taskbarElements["codex-value"].textContent, "22%");
+  assert.strictEqual(taskbarElements["claude-value"].textContent, "5%");
+  assert.strictEqual(taskbarElements["codex-entry"].hidden, false);
+  assert.strictEqual(taskbarElements["claude-entry"].hidden, false);
+  assert.strictEqual(body.classList.contains("dual"), true);
+  assert.strictEqual(taskbarElements["claude-value"].classList.contains("critical"), true);
+  assert.strictEqual(taskbarElements["codex-value"].classList.contains("critical"), false);
+  for (const [percent, expected] of [[16, null], [15, "caution"], [11, "caution"], [10, "warning"], [6, "warning"], [5, "critical"], [0, "critical"]]) {
+    usage = { providers: [{ provider: "codex", percent, stale: false, tooltip: "Codex" }], light: true };
+    await preferencesChanged();
+    for (const level of ["caution", "warning", "critical"]) {
+      assert.strictEqual(taskbarElements["codex-value"].classList.contains(level), level === expected);
+    }
+  }
+  usage = { providers: [{ provider: "codex", percent: 100, stale: false, tooltip: "Codex" }], light: false };
+  await preferencesChanged();
+  assert.strictEqual(taskbarElements["codex-value"].textContent, "100%");
+  assert.strictEqual(taskbarElements["codex-entry"].hidden, false);
+  assert.strictEqual(taskbarElements["claude-entry"].hidden, true);
+  assert.strictEqual(body.classList.contains("dual"), false);
+  usage = { providers: [
+    { provider: "claude", percent: null, stale: true, tooltip: "Claude" },
+    { provider: "codex", percent: 10, stale: true, tooltip: "Codex" },
+  ], light: false };
+  await preferencesChanged();
+  assert.strictEqual(taskbarElements["claude-value"].textContent, "--%");
+  assert.strictEqual(taskbarElements["codex-value"].classList.contains("stale"), true);
+  assert.strictEqual(taskbarElements["codex-value"].classList.contains("warning"), false);
+  assert.deepStrictEqual(body.order.slice(-2), ["claude-entry", "codex-entry"]);
+  usage = { providers: [], light: true };
+  await preferencesChanged();
+  assert.strictEqual(taskbarElements["empty-value"].hidden, false);
+  assert.strictEqual(taskbarElements["codex-entry"].hidden, true);
+  assert.strictEqual(taskbarElements["claude-entry"].hidden, true);
+  process.stdout.write("Provider visibility behavior passed.\n");
+}
+
+main().catch((error) => { console.error(error); process.exitCode = 1; });

@@ -1,6 +1,6 @@
 {
   "name": "codex-usage-wrapper",
-  "version": "1.2.15",
+  "version": "1.2.16",
   "private": true,
   "productName": "Codex Claude Usage",
   "author": "CodexUsage",
@@ -20,7 +20,8 @@
     "verify:release-tag": "node scripts/verify-release-tag.js",
     "verify:updater-manifest": "node scripts/verify-updater-manifest.js",
     "verify:updater-signature": "cargo run --locked --quiet --manifest-path src-tauri/Cargo.toml --example verify_updater_signature --",
-    "test:ui": "node tests/ui-tests.js",
+    "test:ui": "node tests/ui-tests.js && node tests/provider-visibility-tests.js",
+    "test:taskbar-layout": "node tests/taskbar-layout-tests.js",
     "test:release": "node tests/release-tests.js",
     "lint:rust": "cargo fmt --manifest-path src-tauri/Cargo.toml -- --check && cargo clippy --locked --all-targets --manifest-path src-tauri/Cargo.toml -- -D warnings",
     "test:rust": "cargo test --locked --manifest-path src-tauri/Cargo.toml",
