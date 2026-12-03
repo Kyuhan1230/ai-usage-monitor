@@ -1,17 +1,31 @@
 #[cfg(any(windows, test))]
+fn widget_width(hidden: &[String]) -> i32 {
+    if ["codex", "claude"]
+        .iter()
+        .all(|provider| !hidden.iter().any(|name| name == provider))
+    {
+        216
+    } else {
+        116
+    }
+}
+
+#[cfg(any(windows, test))]
 fn widget_bounds(
     bar: (i32, i32, i32, i32),
     tray: (i32, i32, i32, i32),
+    requested_width: i32,
 ) -> Option<(i32, i32, u32, u32)> {
     let height = bar.3 - bar.1;
     if !(24..=120).contains(&height) || bar.2 - bar.0 <= height || tray.0 - bar.0 < 120 {
         return None;
     }
     let widget_height = (height - 8).min(40);
+    let width = requested_width.min(tray.0 - bar.0 - 4);
     Some((
-        tray.0 - 120,
+        tray.0 - width - 4,
         bar.1 + (height - widget_height) / 2,
-        116,
+        width as u32,
         widget_height as u32,
     ))
 }
@@ -137,6 +151,7 @@ pub fn start(app: tauri::AppHandle) {
                             tray_rect.right,
                             tray_rect.bottom,
                         ),
+                        widget_width(&crate::hidden_providers()),
                     )
                 })
             };
@@ -304,7 +319,7 @@ mod tests {
     #[test]
     fn places_readable_widget_immediately_before_the_notification_area() {
         assert_eq!(
-            widget_bounds((0, 1392, 2560, 1440), (2298, 1392, 2560, 1440)),
+            widget_bounds((0, 1392, 2560, 1440), (2298, 1392, 2560, 1440), 116),
             Some((2178, 1396, 116, 40))
         );
     }
@@ -312,15 +327,34 @@ mod tests {
     #[test]
     fn places_widget_inside_a_scaled_taskbar() {
         assert_eq!(
-            widget_bounds((0, 2088, 3840, 2160), (3303, 2088, 3840, 2160)),
-            Some((3183, 2104, 116, 40))
+            widget_bounds((0, 2088, 3840, 2160), (3303, 2088, 3840, 2160), 216),
+            Some((3083, 2104, 216, 40))
         );
     }
 
     #[test]
     fn skips_vertical_or_too_small_taskbars() {
-        assert_eq!(widget_bounds((0, 0, 48, 1080), (0, 850, 48, 1080)), None);
-        assert_eq!(widget_bounds((0, 0, 100, 48), (60, 0, 100, 48)), None);
+        assert_eq!(
+            widget_bounds((0, 0, 48, 1080), (0, 850, 48, 1080), 216),
+            None
+        );
+        assert_eq!(widget_bounds((0, 0, 100, 48), (60, 0, 100, 48), 216), None);
+    }
+
+    #[test]
+    fn widens_only_when_both_providers_are_visible() {
+        assert_eq!(widget_width(&[]), 216);
+        assert_eq!(widget_width(&["claude".into()]), 116);
+        assert_eq!(widget_width(&["codex".into()]), 116);
+        assert_eq!(widget_width(&["codex".into(), "claude".into()]), 116);
+    }
+
+    #[test]
+    fn keeps_wide_widget_inside_a_narrow_taskbar() {
+        assert_eq!(
+            widget_bounds((0, 0, 240, 48), (180, 0, 240, 48), 216),
+            Some((0, 4, 176, 40))
+        );
     }
 
     #[test]
