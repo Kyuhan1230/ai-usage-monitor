@@ -33,11 +33,13 @@ browser.stderr.on("data", (chunk) => { browserStderr = (browserStderr + chunk).s
 browser.on("error", (error) => { browserError = error.message; });
 browser.on("exit", (code, signal) => { browserExit = { code, signal }; });
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const browserStartupTimeoutMs = 60_000;
 
 async function main() {
   try {
     let port;
-    for (let attempt = 0; attempt < 100; attempt++) {
+    const startupDeadline = Date.now() + browserStartupTimeoutMs;
+    while (Date.now() < startupDeadline) {
       const portFile = path.join(profile, "DevToolsActivePort");
       if (fs.existsSync(portFile)) {
         port = fs.readFileSync(portFile, "utf8").split("\n")[0];
@@ -49,7 +51,7 @@ async function main() {
     if (!port) {
       const detail = browserError || (browserExit
         ? `exit code ${browserExit.code}, signal ${browserExit.signal}`
-        : "process still running after 10 seconds");
+        : `process still running after ${browserStartupTimeoutMs / 1000} seconds`);
       throw new Error(`Chrome failed to start: ${detail}\n${browserStderr.trim()}`);
     }
 
