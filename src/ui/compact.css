@@ -93,6 +93,32 @@ input:focus-visible {
   padding-bottom: var(--compact-titlebar-padding-bottom);
 }
 
+.provider-visibility {
+  -webkit-app-region: no-drag;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.provider-visibility label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.provider-visibility input { margin: 0; }
+#show-codex { accent-color: var(--codex); }
+#show-claude { accent-color: var(--claude); }
+#show-codex:checked + span { color: var(--codex); }
+#show-claude:checked + span { color: var(--claude); }
+.provider-visibility-message { margin: 0; color: var(--bad); font-size: 12px; }
+.provider-visibility-message:empty { display: none; }
+
 .eyebrow {
   color: var(--muted);
   font: 11px Consolas, "Cascadia Mono", monospace;
@@ -462,6 +488,12 @@ h1 {
   .meters {
     grid-template-columns: minmax(0, 1fr);
   }
+}
+
+@media (max-width: 420px) {
+  .titlebar { flex-wrap: wrap; }
+  .window-actions { margin-left: auto; }
+  .provider-visibility { order: 3; flex-basis: 100%; margin-left: 0; }
 }
 
 @media (max-width: 340px) {

@@ -13,6 +13,11 @@ const {
 const ids = [
   "meters",
   "no-provider",
+  "no-provider-title",
+  "no-provider-detail",
+  "show-codex",
+  "show-claude",
+  "provider-visibility-message",
   "codex-state",
   "codex-auth-notice",
   "codex-auth-notice-text",
@@ -170,6 +175,12 @@ function renderAuthNotice(snapshot, provider) {
 
 function render(snapshot) {
   const providers = activeProviders(snapshot);
+  const hidden = Array.isArray(snapshot.hiddenProviders) ? snapshot.hiddenProviders : [];
+  for (const provider of ["codex", "claude"]) {
+    if (!el[`show-${provider}`].disabled) {
+      el[`show-${provider}`].checked = !hidden.includes(provider);
+    }
+  }
   const hasCodex = providers.includes("codex");
   const hasClaude = providers.includes("claude");
   document.querySelector('[data-tool="codex"]').hidden = !hasCodex;
@@ -178,6 +189,11 @@ function render(snapshot) {
   renderAuthNotice(snapshot, "claude");
   el.meters.hidden = !providers.length;
   el["no-provider"].hidden = providers.length > 0;
+  const allHidden = hidden.includes("codex") && hidden.includes("claude");
+  el["no-provider-title"].textContent = allHidden ? "표시할 도구가 없습니다." : "연결된 도구가 없습니다.";
+  el["no-provider-detail"].textContent = allHidden
+    ? "위에서 표시할 도구를 선택하세요."
+    : "Setup에서 Codex 또는 Claude Code에 로그인한 뒤 사용량을 확인하세요.";
   // 열 수는 표시 대상 공급자 수에서 파생한다. 한쪽이 빈 2열 그리드를 남기지 않는다.
   el.meters.dataset.providerCount = String(providers.length);
 
@@ -265,6 +281,31 @@ async function refresh(force = false) {
   }
 }
 
+for (const provider of ["codex", "claude"]) {
+  el[`show-${provider}`].addEventListener("change", async () => {
+    const hidden = !el[`show-${provider}`].checked;
+    el["show-codex"].disabled = true;
+    el["show-claude"].disabled = true;
+    el["provider-visibility-message"].textContent = "";
+    try {
+      await window.usageApp.setProviderHidden(provider, hidden);
+    } catch (_error) {
+      el[`show-${provider}`].checked = hidden;
+      el["provider-visibility-message"].textContent = "표시 설정을 저장하지 못했습니다.";
+    } finally {
+      el["show-codex"].disabled = false;
+      el["show-claude"].disabled = false;
+      try {
+        await refresh();
+      } catch (_error) {
+        if (!el["provider-visibility-message"].textContent) {
+          el["provider-visibility-message"].textContent = "표시 상태를 새로고침하지 못했습니다.";
+        }
+      }
+    }
+  });
+}
+
 el["always-on-top"].addEventListener("change", async () => {
   render(await window.usageApp.setAlwaysOnTop(el["always-on-top"].checked));
 });
@@ -304,4 +345,5 @@ for (const provider of ["codex", "claude"]) {
   });
 }
 refresh();
+window.usageApp.onPreferencesChanged(() => refresh()).catch(() => {});
 setInterval(refresh, 10000);

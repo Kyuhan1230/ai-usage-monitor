@@ -21,7 +21,7 @@ use std::time::Duration;
 use tauri::ipc::Channel;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 use tauri_plugin_notification::NotificationExt;
 
 struct RuntimeState {
@@ -70,6 +70,7 @@ const UPDATE_MONITOR_ERROR_SLEEP: Duration = Duration::from_secs(15 * 60);
 // 기존 설치본의 자동 실행 설정을 잃지 않기 위한 내부 레지스트리 값이다.
 const LAUNCH_AT_LOGIN_REGISTRY_VALUE: &str = "Codex Claude Usage";
 static UPDATE_MENU_ITEM: OnceLock<MenuItem<tauri::Wry>> = OnceLock::new();
+static PREFERENCES_LOCK: Mutex<()> = Mutex::new(());
 
 fn activity_monitoring_enabled() -> bool {
     read_json(&data_dir().join("monitoring.json"))
@@ -211,6 +212,7 @@ fn update_hidden_provider(provider: &str, hidden: bool) -> Result<Vec<String>, S
     if provider != "codex" && provider != "claude" {
         return Err(format!("알 수 없는 공급자입니다: {provider}"));
     }
+    let _guard = PREFERENCES_LOCK.lock().map_err(|error| error.to_string())?;
     let path = data_dir().join("preferences.json");
     let mut preferences = read_json(&path).unwrap_or_else(|| json!({}));
     let mut list = hidden_providers();
@@ -224,6 +226,20 @@ fn update_hidden_provider(provider: &str, hidden: bool) -> Result<Vec<String>, S
     preferences["hiddenProviders"] = json!(list);
     write_json(&path, &preferences)?;
     Ok(list)
+}
+
+fn taskbar_preferred_provider() -> &'static str {
+    let preferences = read_json(&data_dir().join("preferences.json"));
+    if preferences
+        .as_ref()
+        .and_then(|value| value.get("taskbarProvider"))
+        .and_then(Value::as_str)
+        == Some("claude")
+    {
+        "claude"
+    } else {
+        "codex"
+    }
 }
 
 fn snapshot_value(app: &AppHandle) -> Value {
@@ -264,6 +280,7 @@ fn snapshot_value(app: &AppHandle) -> Value {
             "claude": {"authState": cached_auth_state(&provider_auth.claude), "hidden": is_hidden("claude")}
         },
         "hiddenProviders": hidden_providers(),
+        "taskbarProvider": taskbar_preferred_provider(),
         "window": {"alwaysOnTop":window.always_on_top,"opacity":window.opacity},
         "launchAtLogin": launch_at_login()
     })
@@ -1079,7 +1096,25 @@ fn set_provider_hidden(
 ) -> Result<Vec<String>, String> {
     let result = update_hidden_provider(&provider, hidden)?;
     update_usage_tray(&app);
+    let _ = app.emit("usage-preferences-changed", ());
     Ok(result)
+}
+
+#[tauri::command]
+fn set_taskbar_provider(app: AppHandle, provider: String) -> Result<String, String> {
+    if provider != "codex" && provider != "claude" {
+        return Err(format!("알 수 없는 공급자입니다: {provider}"));
+    }
+    let _guard = PREFERENCES_LOCK.lock().map_err(|error| error.to_string())?;
+    let path = data_dir().join("preferences.json");
+    let mut preferences = read_json(&path).unwrap_or_else(|| json!({}));
+    if !preferences.is_object() {
+        preferences = json!({});
+    }
+    preferences["taskbarProvider"] = json!(provider);
+    write_json(&path, &preferences)?;
+    let _ = app.emit("usage-preferences-changed", ());
+    Ok(provider)
 }
 
 #[tauri::command]
@@ -1116,7 +1151,23 @@ fn update_usage_tray(app: &AppHandle) {
 fn taskbar_usage() -> Value {
     let directory = data_dir();
     let codex = read_json(&directory.join("status.json"));
-    let usage = tray_usage::select_codex_usage(codex.as_ref(), &hidden_providers());
+    let claude = read_json(&directory.join("claude-status.json"));
+    let usages = tray_usage::select_taskbar_usage(
+        codex.as_ref(),
+        claude.as_ref(),
+        &hidden_providers(),
+        taskbar_preferred_provider(),
+    )
+    .into_iter()
+    .map(|(provider, usage)| {
+        json!({
+            "provider": provider,
+            "percent": usage.percent,
+            "stale": usage.stale,
+            "tooltip": usage.tooltip
+        })
+    })
+    .collect::<Vec<_>>();
     #[cfg(windows)]
     let light = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
         .open_subkey("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize")
@@ -1126,7 +1177,7 @@ fn taskbar_usage() -> Value {
         != 0;
     #[cfg(not(windows))]
     let light = true;
-    json!({"percent": usage.percent, "stale": usage.stale, "tooltip": usage.tooltip, "light": light})
+    json!({"providers": usages, "light": light})
 }
 
 fn start_usage_tray_monitor(app: AppHandle) {
@@ -1268,6 +1319,7 @@ pub fn run() {
             open_official_guide,
             set_launch_at_login,
             set_provider_hidden,
+            set_taskbar_provider,
             quit_app
         ])
         .build(tauri::generate_context!())

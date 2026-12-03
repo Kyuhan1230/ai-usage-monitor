@@ -16,11 +16,17 @@
         <div class="eyebrow">AI CLI Usage</div>
         <h1>사용량 요약</h1>
       </div>
+      <div class="provider-visibility" role="group" aria-label="표시할 도구">
+        <span class="provider-visibility-label">표시</span>
+        <label><input id="show-codex" type="checkbox"><span>Codex</span></label>
+        <label><input id="show-claude" type="checkbox"><span>Claude</span></label>
+      </div>
       <div class="window-actions">
         <button class="icon-button" id="minimize" type="button" title="최소화" aria-label="최소화">-</button>
         <button class="icon-button" id="close" type="button" title="트레이로 숨기기" aria-label="트레이로 숨기기">x</button>
       </div>
     </header>
+    <p id="provider-visibility-message" class="provider-visibility-message" role="status" aria-live="polite"></p>
 
     <section class="meters" id="meters">
       <article class="meter" data-tool="codex">
@@ -107,8 +113,8 @@
     </section>
 
     <section id="no-provider" class="no-provider" hidden aria-live="polite">
-      <strong>연결된 도구가 없습니다.</strong>
-      <span>Setup에서 Codex 또는 Claude Code에 로그인한 뒤 사용량을 확인하세요.</span>
+      <strong id="no-provider-title">연결된 도구가 없습니다.</strong>
+      <span id="no-provider-detail">Setup에서 Codex 또는 Claude Code에 로그인한 뒤 사용량을 확인하세요.</span>
     </section>
 
     <section class="controls">
