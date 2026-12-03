@@ -24,7 +24,14 @@ if (!browserPath) throw new Error("Chrome or Edge is required; set CHROME_BIN to
 const browser = spawn(browserPath, [
   "--headless=new", "--disable-gpu", "--no-first-run", "--remote-debugging-port=0",
   `--user-data-dir=${profile}`, "about:blank",
-], { windowsHide: true, stdio: "ignore" });
+], { windowsHide: true, stdio: ["ignore", "ignore", "pipe"] });
+let browserStderr = "";
+let browserExit = null;
+let browserError = null;
+browser.stderr.setEncoding("utf8");
+browser.stderr.on("data", (chunk) => { browserStderr = (browserStderr + chunk).slice(-8192); });
+browser.on("error", (error) => { browserError = error.message; });
+browser.on("exit", (code, signal) => { browserExit = { code, signal }; });
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 async function main() {
@@ -36,9 +43,15 @@ async function main() {
         port = fs.readFileSync(portFile, "utf8").split("\n")[0];
         break;
       }
+      if (browserExit || browserError) break;
       await wait(100);
     }
-    if (!port) throw new Error("Chrome failed to start");
+    if (!port) {
+      const detail = browserError || (browserExit
+        ? `exit code ${browserExit.code}, signal ${browserExit.signal}`
+        : "process still running after 10 seconds");
+      throw new Error(`Chrome failed to start: ${detail}\n${browserStderr.trim()}`);
+    }
 
     const tabs = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
     const socket = new WebSocket(tabs[0].webSocketDebuggerUrl);
