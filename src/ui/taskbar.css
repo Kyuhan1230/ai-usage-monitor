@@ -14,6 +14,6 @@ body.dark .usage-value.stale { color: #d3d7df; }
 body.dark .usage-value.caution { color: #ffd15c; }
 body.dark .usage-value.warning { color: #ffad55; }
 body.dark .usage-value.critical { color: #ff6b6b; }
-body.dual { gap: clamp(0.5px, 1.5vw, 3px); font-size: clamp(3px, 12.5vw, 14px); }
+body.dual { gap: clamp(0.5px, 1.5vw, 3px); font-size: min(18px, 11vw, 80vh); }
 body.dual .provider-usage { gap: clamp(0.5px, 1.5vw, 2px); }
-body.dual .provider-icon { width: clamp(3px, 11vw, 12px); height: clamp(3px, 11vw, 12px); }
+body.dual .provider-icon { width: min(16px, 10vw, 80vh); height: min(16px, 10vw, 80vh); }

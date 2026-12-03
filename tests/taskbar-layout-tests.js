@@ -42,8 +42,16 @@ async function main() {
     while (Date.now() < startupDeadline) {
       const portFile = path.join(profile, "DevToolsActivePort");
       if (fs.existsSync(portFile)) {
-        port = fs.readFileSync(portFile, "utf8").split("\n")[0];
-        break;
+        try {
+          const [candidate, browserPath] = fs.readFileSync(portFile, "utf8").split("\n");
+          if (/^\d+$/.test(candidate) && browserPath) {
+            port = candidate;
+            break;
+          }
+        } catch (error) {
+          // Windows may briefly lock the file while the browser writes it.
+          if (error.code !== "EBUSY" && error.code !== "ENOENT") throw error;
+        }
       }
       if (browserExit || browserError) break;
       await wait(100);
@@ -144,7 +152,7 @@ async function main() {
       })`);
       assert.deepStrictEqual(summary, { codex: true, claude: showClaude, claudeHidden: !showClaude });
 
-      await navigate("taskbar.html", 77, 27, 1.5);
+      await navigate("taskbar.html", showClaude ? 144 : 77, 27, 1.5);
       await evaluate("document.documentElement.style.background = '#20242c'");
       const widget = await evaluate(`({
         codex: document.getElementById("codex-value").textContent,
@@ -167,9 +175,8 @@ async function main() {
 
     await evaluate("document.documentElement.style.background = '#20242c'");
 
-    async function render(values, width, light = false) {
-      const height = Math.max(1, Math.round(width * 40 / 116));
-      await cdp("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 2, mobile: false });
+    async function render(values, width, light = false, height = Math.max(1, Math.round(width * 40 / 116)), scale = 2) {
+      await cdp("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: scale, mobile: false });
       await evaluate(`window.__mock = ${JSON.stringify({ providers: values, light })}; window.__notify()`);
       return evaluate(`(() => {
         const rect = (element) => {
@@ -198,6 +205,21 @@ async function main() {
       })()`);
     }
     const item = (provider, percent, stale = false) => ({ provider, percent, stale, tooltip: `MOCK ${provider}` });
+    // The native dual-provider window is 216 physical pixels wide and 40 high.
+    for (const scale of [1, 1.25, 1.5, 1.75, 2]) {
+      const width = Math.round(216 / scale);
+      const height = Math.round(40 / scale);
+      for (const values of [[100, 100], [100, null]]) {
+        const result = await render([item("codex", values[0]), item("claude", values[1])], width, false, height, scale);
+        assert(result.fontSize * scale >= (scale === 1 ? 18 : 22), `Dual text is too small at ${scale * 100}%: ${result.fontSize * scale}px`);
+        for (const entry of Object.values(result.entries)) {
+          assert(entry.root.left >= -0.2 && entry.root.right <= width + 0.2, `Dual entry clipped at ${scale * 100}%`);
+          assert(entry.icon.right <= entry.label.left + 0.2, `Dual icon overlaps value at ${scale * 100}%`);
+          assert(entry.label.right <= entry.root.right + 0.2, `Dual value clipped at ${scale * 100}%`);
+          assert(entry.label.top >= -0.2 && entry.label.bottom <= height + 0.2, `Dual value clipped vertically at ${scale * 100}%`);
+        }
+      }
+    }
     const widths = [116, 93, 77, 66, 58, 46, 39, 29];
     let layoutChecks = 0;
     for (const width of widths) {
