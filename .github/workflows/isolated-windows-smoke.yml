@@ -46,11 +46,51 @@ jobs:
           $uninstall = Join-Path $target 'uninstall.exe'
           if (!(Test-Path -LiteralPath $app) -or !(Test-Path -LiteralPath $uninstall)) { throw 'Install did not produce app and uninstaller' }
           Write-Output 'PASS: clean silent per-user install'
+          # Host-only change: each GitHub-hosted job gets a fresh Windows VM.
+          auditpol.exe /set /subcategory:"Filtering Platform Connection" /success:enable /failure:enable
+          if ($LASTEXITCODE -ne 0) { throw 'Could not enable process-attributed network auditing' }
+          $start = Get-Date
+          $roots = @(
+            (Join-Path $env:USERPROFILE '.codex-usage-wrapper'),
+            (Join-Path $env:APPDATA 'local.codex-claude-usage'),
+            (Join-Path $env:LOCALAPPDATA 'local.codex-claude-usage')
+          )
+          function Get-FileSnapshot {
+            $entries = @{}
+            for ($i=0; $i -lt $roots.Count; $i++) {
+              if (!(Test-Path -LiteralPath $roots[$i])) { continue }
+              foreach ($f in Get-ChildItem -LiteralPath $roots[$i] -File -Recurse) {
+                $key = "$i/" + [IO.Path]::GetRelativePath($roots[$i], $f.FullName)
+                $entries[$key] = "$($f.Length):$($f.LastWriteTimeUtc.Ticks)"
+              }
+            }
+            return $entries
+          }
+          $before = Get-FileSnapshot
           $running = $null
           try {
             $running = Start-Process -FilePath $app -PassThru -WindowStyle Hidden
-            if ($running.WaitForExit(12000)) { throw "App exited during observation: $($running.ExitCode)" }
-            Write-Output 'PASS: installed executable remained running for 12 seconds'
+            if ($running.WaitForExit(35000)) { throw "App exited during observation: $($running.ExitCode)" }
+            Write-Output 'PASS: installed executable remained running for 35 seconds'
+            $after = Get-FileSnapshot
+            $changed = @($after.Keys | Where-Object { $before[$_] -ne $after[$_] })
+            Write-Output "New or modified file counts in app-owned roots: $($changed.Count)"
+            foreach ($g in $changed | Group-Object { ($_ -split '/',2)[0] }) { Write-Output "App storage root $($g.Name): $($g.Count) changes" }
+            $events = @(Get-WinEvent -FilterHashtable @{LogName='Security'; ID=5156,5157; StartTime=$start} -ErrorAction SilentlyContinue)
+            if ($events.Count -eq 0) { throw 'No network audit events; observation is inconclusive' }
+            $appEvents = @(
+              foreach ($e in $events) {
+                $map = @{}
+                foreach ($field in ([xml]$e.ToXml()).Event.EventData.Data) { $map[$field.Name] = $field.'#text' }
+                if ($map['Application'] -notlike '*\UsageMonitorSmoke\codex-claude-usage.exe') { continue }
+                if ($map['Direction'] -ne '%%14593') { continue }
+                $dst = $map['DestAddress']
+                $direction = if ($dst -in '127.0.0.1','::1') { 'loopback' } else { 'non-loopback' }
+                [pscustomobject]@{ EventId=$e.Id; Scope=$direction; Port=$map['DestPort'] }
+              }
+            )
+            Write-Output "Network audit source events: $($events.Count); app executable outbound records: $($appEvents.Count)"
+            foreach ($g in $appEvents | Group-Object EventId,Scope,Port) { Write-Output "App network event $($g.Name): $($g.Count)" }
           } finally {
             if ($running -and !$running.HasExited) { Stop-Process -Id $running.Id; $null = $running.WaitForExit(10000) }
             Invoke-CheckedProcess $uninstall '/S'
@@ -58,4 +98,4 @@ jobs:
             if (Test-Path -LiteralPath $app) { throw 'Uninstall left the executable at the install location' }
             Write-Output 'PASS: uninstall removed the application executable'
           }
-          Write-Output 'Not assessed: GUI/taskbar, egress, file I/O, signed updater, actual provider login'
+          Write-Output 'Not assessed: GUI/taskbar, child-process traffic, file reads, signed updater, actual provider login'
