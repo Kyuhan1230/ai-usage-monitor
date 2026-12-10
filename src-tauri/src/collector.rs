@@ -576,9 +576,8 @@ pub fn capture_claude(
     history_dir: &Path,
     timeout: Duration,
 ) -> Result<Value, String> {
-    let executable = resolve_claude_command().ok_or_else(|| {
-        "Claude Code를 찾을 수 없습니다.".to_string()
-    })?;
+    let executable =
+        resolve_claude_command().ok_or_else(|| "Claude Code를 찾을 수 없습니다.".to_string())?;
     let mut command = Command::new(executable.path());
     command.arg("/usage");
     let output = command_output_with_timeout(command, timeout)?;
@@ -686,10 +685,8 @@ mod tests {
 
     #[test]
     fn approved_identity_rejects_change_or_removal_without_fallback() {
-        let folder = std::env::temp_dir().join(format!(
-            "usage-monitor-cli-identity-{}",
-            std::process::id()
-        ));
+        let folder =
+            std::env::temp_dir().join(format!("usage-monitor-cli-identity-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
         let path = folder.join("codex.exe");
         std::fs::write(&path, b"MZ-approved-fixture").unwrap();
