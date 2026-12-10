@@ -40,7 +40,7 @@ jobs:
         run: npm run test:taskbar-layout
 
       - name: Build Tauri NSIS installer
-        run: npm run dist:ci -- -- --locked
+        run: node ./node_modules/@tauri-apps/cli/tauri.js build --bundles nsis --config src-tauri/tauri.ci.conf.json -- --locked
 
       - name: Enforce lightweight installer budget
         shell: pwsh
