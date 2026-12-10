@@ -31,7 +31,7 @@ sha2 = "=0.10.9"
 tauri = { version = "2.11.5", features = ["tray-icon"] }
 tauri-plugin-notification = "2.3.3"
 tauri-plugin-single-instance = "2.4.3"
-tauri-plugin-updater = { version = "=2.12.0", default-features = false, features = ["rustls-tls", "zip"] }
+tauri-plugin-updater = { version = "=2.12.0", default-features = false, features = ["rustls-tls"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.61.3", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
