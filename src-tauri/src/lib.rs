@@ -1013,8 +1013,8 @@ fn open_login_terminal(provider: String) -> Result<Value, String> {
         "claude" => (resolve_claude_command(), &["auth", "login"][..]),
         _ => return Err("지원하지 않는 로그인 제공자입니다.".into()),
     };
-    let executable = executable
-        .ok_or("승인한 실행 파일을 확인할 수 없습니다. 설정에서 다시 지정해 주세요.")?;
+    let executable =
+        executable.ok_or("승인한 실행 파일을 확인할 수 없습니다. 설정에서 다시 지정해 주세요.")?;
     let mut command = Command::new(executable.path());
     command.args(arguments);
     #[cfg(windows)]
@@ -1031,7 +1031,9 @@ fn open_login_terminal(provider: String) -> Result<Value, String> {
 #[cfg(windows)]
 fn confirm_cli_approval(provider: &str, path: &std::path::Path) -> Result<(), String> {
     use windows::{
-        Win32::UI::WindowsAndMessaging::{IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO, MessageBoxW},
+        Win32::UI::WindowsAndMessaging::{
+            IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO, MessageBoxW,
+        },
         core::{PCWSTR, w},
     };
     let cli = inspect_trusted_cli(provider, path)?;
