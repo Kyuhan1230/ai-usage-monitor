@@ -35,7 +35,8 @@ assert.match(releaseWorkflow, /github\.ref == 'refs\/heads\/main'/);
 assert.match(releaseWorkflow, /contents: read/);
 assert.match(releaseWorkflow, /persist-credentials: false/);
 assert.match(releaseWorkflow, /git diff --exit-code -- package-lock\.json src-tauri\/Cargo\.lock/);
-assert.match(releaseWorkflow, /npm run dist:ci -- -- --locked/);
+const lockedInstallerCommand = "node ./node_modules/@tauri-apps/cli/tauri.js build --bundles nsis --config src-tauri/tauri.ci.conf.json -- --locked";
+assert.ok(releaseWorkflow.includes(`run: ${lockedInstallerCommand}`));
 assert.match(releaseWorkflow, /Get-FileHash -LiteralPath \$candidate -Algorithm SHA256/);
 assert.match(releaseWorkflow, /steps\.candidate\.outputs\.artifact-id/);
 assert.match(releaseWorkflow, /steps\.candidate\.outputs\.artifact-digest/);
@@ -89,7 +90,7 @@ assert.strictEqual(
   packageJson.scripts["dist:ci"],
   "tauri build --bundles nsis --config src-tauri/tauri.ci.conf.json",
 );
-assert.match(ciWorkflow, /run: npm run dist:ci/);
+assert.ok(ciWorkflow.includes(`run: ${lockedInstallerCommand}`));
 assert.doesNotMatch(ciWorkflow, /npm run dist -- --config/);
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "updater-manifest-"));
