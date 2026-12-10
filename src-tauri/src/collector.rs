@@ -1,9 +1,9 @@
-use crate::storage::{append_history_if_changed, home_dir, now_kst_iso, read_json, write_json};
+use crate::storage::{append_history_if_changed, data_dir, now_kst_iso, read_json, write_json};
 use chrono::{FixedOffset, TimeZone};
 use regex::Regex;
 use serde_json::{Value, json};
-use std::collections::HashSet;
-use std::ffi::OsString;
+use sha2::{Digest, Sha256};
+use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -16,7 +16,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CliState {
     Ready,
-    DesktopBundleOnly,
+    NeedsReapproval,
     Missing,
 }
 
@@ -52,7 +52,7 @@ impl CliState {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Ready => "ready",
-            Self::DesktopBundleOnly => "desktop_bundle_only",
+            Self::NeedsReapproval => "needs_reapproval",
             Self::Missing => "missing",
         }
     }
@@ -67,104 +67,6 @@ fn hide_window(command: &mut Command) {
 #[cfg(not(windows))]
 fn hide_window(_command: &mut Command) {}
 
-#[cfg(windows)]
-fn current_path_values() -> Vec<OsString> {
-    use winreg::RegKey;
-    use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
-
-    let mut values = std::env::var_os("PATH").into_iter().collect::<Vec<_>>();
-    let user = RegKey::predef(HKEY_CURRENT_USER);
-    if let Ok(environment) = user.open_subkey("Environment")
-        && let Ok(path) = environment.get_value::<String, _>("Path")
-    {
-        values.push(path.into());
-    }
-    let machine = RegKey::predef(HKEY_LOCAL_MACHINE);
-    if let Ok(environment) =
-        machine.open_subkey("SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment")
-        && let Ok(path) = environment.get_value::<String, _>("Path")
-    {
-        values.push(path.into());
-    }
-    values
-}
-
-#[cfg(not(windows))]
-fn current_path_values() -> Vec<OsString> {
-    std::env::var_os("PATH").into_iter().collect()
-}
-
-fn path_candidate_names(name: &str) -> Vec<String> {
-    if Path::new(name).extension().is_some() {
-        vec![name.to_string()]
-    } else {
-        // Windows npm 설치는 Unix용 확장자 없는 shim과 .cmd 런처를 함께 둔다.
-        // 확장자 없는 shim을 Command::new로 실행하면 ERROR_BAD_EXE_FORMAT(193)이 난다.
-        #[cfg(windows)]
-        let names = [
-            format!("{name}.exe"),
-            format!("{name}.cmd"),
-            format!("{name}.bat"),
-        ];
-        #[cfg(not(windows))]
-        let names = [name.to_string()];
-
-        names.into_iter().collect()
-    }
-}
-
-/// Windows에서는 실제 실행 가능한 런처만 선택한다.
-/// `where.exe`가 npm의 확장자 없는 Unix shim을 함께 반환할 수 있기 때문이다.
-#[cfg(windows)]
-fn is_launchable_command_path(path: &Path) -> bool {
-    path.extension()
-        .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| {
-            ["exe", "com", "cmd", "bat"]
-                .iter()
-                .any(|supported| extension.eq_ignore_ascii_case(supported))
-        })
-}
-
-#[cfg(not(windows))]
-fn is_launchable_command_path(_path: &Path) -> bool {
-    true
-}
-
-fn fresh_path_candidates(name: &str) -> Vec<PathBuf> {
-    let names = path_candidate_names(name);
-    current_path_values()
-        .into_iter()
-        .flat_map(|value| std::env::split_paths(&value).collect::<Vec<_>>())
-        .map(|path| PathBuf::from(path.to_string_lossy().trim().trim_matches('"')))
-        .filter(|path| !path.as_os_str().is_empty())
-        .flat_map(|directory| names.iter().map(move |name| directory.join(name)))
-        .filter(|path| path.exists())
-        .collect()
-}
-
-fn command_candidates(name: &str) -> Vec<PathBuf> {
-    let mut candidates = Vec::new();
-    let mut command = Command::new("where.exe");
-    command.arg(name);
-    hide_window(&mut command);
-    if let Ok(output) = command.output()
-        && output.status.success()
-    {
-        candidates.extend(
-            String::from_utf8_lossy(&output.stdout)
-                .lines()
-                .map(str::trim)
-                .filter(|line| !line.is_empty())
-                .map(PathBuf::from),
-        );
-    }
-    candidates.extend(fresh_path_candidates(name));
-    let mut seen = HashSet::new();
-    candidates.retain(|path| seen.insert(path.to_string_lossy().to_ascii_lowercase()));
-    candidates
-}
-
 fn is_protected_codex_desktop_resource(path: &Path) -> bool {
     let normalized = path
         .to_string_lossy()
@@ -174,81 +76,161 @@ fn is_protected_codex_desktop_resource(path: &Path) -> bool {
         && normalized.contains("\\app\\resources\\codex")
 }
 
-pub fn resolve_command(name: &str) -> Option<PathBuf> {
-    command_candidates(name).into_iter().find(|path| {
-        path.exists()
-            && is_launchable_command_path(path)
-            && !is_protected_codex_desktop_resource(path)
+pub struct TrustedCli {
+    path: PathBuf,
+    sha256: String,
+    // Keep the read-only handle alive through process creation.
+    _file: File,
+}
+
+impl TrustedCli {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn sha256(&self) -> &str {
+        &self.sha256
+    }
+}
+
+fn cli_name(provider: &str) -> Option<&'static str> {
+    match provider {
+        "codex" => Some("codex.exe"),
+        "claude" => Some("claude.exe"),
+        _ => None,
+    }
+}
+
+fn cli_approval_path(provider: &str) -> PathBuf {
+    data_dir().join(format!("{provider}-cli-approval.json"))
+}
+
+#[cfg(windows)]
+fn is_local_absolute(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    path.is_absolute()
+        && matches!(
+            path.components().next(),
+            Some(Component::Prefix(prefix))
+                if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+        )
+}
+
+#[cfg(not(windows))]
+fn is_local_absolute(path: &Path) -> bool {
+    path.is_absolute()
+}
+
+fn has_cli_name(path: &Path, expected: &str) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case(expected))
+}
+
+pub fn inspect_trusted_cli(provider: &str, path: &Path) -> Result<TrustedCli, String> {
+    let name = cli_name(provider).ok_or("지원하지 않는 CLI입니다.")?;
+    if !is_local_absolute(path) || !has_cli_name(path, name) {
+        return Err(format!(
+            "{name}의 로컬 전체 경로를 입력해 주세요. 스크립트는 지원하지 않습니다."
+        ));
+    }
+    let path = path
+        .canonicalize()
+        .map_err(|_| "실행 파일을 찾지 못했습니다.")?;
+    if !is_local_absolute(&path)
+        || !has_cli_name(&path, name)
+        || is_protected_codex_desktop_resource(&path)
+    {
+        return Err("독립 실행 CLI의 로컬 실행 파일만 지정할 수 있습니다.".into());
+    }
+    let metadata = path
+        .metadata()
+        .map_err(|_| "실행 파일을 읽지 못했습니다.")?;
+    if !metadata.is_file() || metadata.len() > 512 * 1024 * 1024 {
+        return Err("일반 실행 파일만 지정할 수 있습니다.".into());
+    }
+
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.share_mode(1); // FILE_SHARE_READ: reject other writers/deleters while held.
+    }
+    let mut file = options
+        .open(&path)
+        .map_err(|_| "실행 파일을 읽지 못했습니다.")?;
+    let mut header = [0_u8; 2];
+    file.read_exact(&mut header)
+        .map_err(|_| "Windows 실행 파일이 아닙니다.")?;
+    if header != *b"MZ" {
+        return Err("Windows 실행 파일이 아닙니다.".into());
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(header);
+    let mut reader = BufReader::new(&mut file);
+    loop {
+        let bytes = reader
+            .fill_buf()
+            .map_err(|_| "실행 파일을 읽지 못했습니다.")?;
+        if bytes.is_empty() {
+            break;
+        }
+        hasher.update(bytes);
+        let count = bytes.len();
+        reader.consume(count);
+    }
+    Ok(TrustedCli {
+        path,
+        sha256: format!("{:x}", hasher.finalize()),
+        _file: file,
     })
 }
 
-pub fn resolve_codex_command() -> Option<PathBuf> {
-    resolve_command("codex.exe")
-        .or_else(|| resolve_command("codex"))
-        .or_else(|| {
-            std::env::var_os("LOCALAPPDATA")
-                .map(PathBuf::from)
-                .map(|path| path.join("Programs/OpenAI/Codex/bin/codex.exe"))
-                .filter(|path| path.exists())
-        })
-        .or_else(|| {
-            std::env::var_os("APPDATA")
-                .map(PathBuf::from)
-                .map(|path| path.join("npm/codex.cmd"))
-                .filter(|path| path.exists())
-        })
-        .or_else(|| {
-            let path = home_dir().join(".local/bin/codex.exe");
-            path.exists().then_some(path)
-        })
+pub fn save_cli_approval(provider: &str, cli: &TrustedCli) -> Result<(), String> {
+    let path = cli.path.to_str().ok_or("실행 경로를 저장할 수 없습니다.")?;
+    write_json(
+        &cli_approval_path(provider),
+        &json!({ "path": path, "sha256": cli.sha256 }),
+    )
 }
 
-pub fn resolve_claude_command() -> Option<PathBuf> {
-    resolve_command("claude.exe")
-        .or_else(|| resolve_command("claude"))
-        .or_else(|| {
-            let path = home_dir().join(".local/bin/claude.exe");
-            path.exists().then_some(path)
-        })
-        .or_else(|| {
-            std::env::var_os("LOCALAPPDATA")
-                .map(PathBuf::from)
-                .map(|path| path.join("Microsoft/WinGet/Links/claude.exe"))
-                .filter(|path| path.exists())
-        })
-        .or_else(|| {
-            std::env::var_os("APPDATA")
-                .map(PathBuf::from)
-                .map(|path| path.join("npm/claude.cmd"))
-                .filter(|path| path.exists())
-        })
-        .or_else(|| {
-            let path = home_dir().join(".claude/local/claude.exe");
-            path.exists().then_some(path)
-        })
+fn resolve_approved_cli(provider: &str, approval: &Value) -> Option<TrustedCli> {
+    let recorded_path = Path::new(approval.get("path")?.as_str()?);
+    let recorded_hash = approval.get("sha256")?.as_str()?;
+    let actual = inspect_trusted_cli(provider, recorded_path).ok()?;
+    (actual.path == recorded_path && actual.sha256 == recorded_hash).then_some(actual)
+}
+
+fn resolve_trusted_cli(provider: &str) -> Option<TrustedCli> {
+    let approval = read_json(&cli_approval_path(provider))?;
+    resolve_approved_cli(provider, &approval)
+}
+
+pub fn resolve_codex_command() -> Option<TrustedCli> {
+    resolve_trusted_cli("codex")
+}
+
+pub fn resolve_claude_command() -> Option<TrustedCli> {
+    resolve_trusted_cli("claude")
+}
+
+fn cli_state(provider: &str) -> CliState {
+    if resolve_trusted_cli(provider).is_some() {
+        CliState::Ready
+    } else if cli_approval_path(provider).exists() {
+        CliState::NeedsReapproval
+    } else {
+        CliState::Missing
+    }
 }
 
 pub fn codex_cli_state() -> CliState {
-    if resolve_codex_command().is_some() {
-        return CliState::Ready;
-    }
-    let desktop_bundle_found = ["codex.exe", "codex"]
-        .iter()
-        .flat_map(|name| command_candidates(name))
-        .any(|path| is_protected_codex_desktop_resource(&path));
-    if desktop_bundle_found {
-        CliState::DesktopBundleOnly
-    } else {
-        CliState::Missing
-    }
+    cli_state("codex")
 }
 
 pub fn claude_cli_state() -> CliState {
-    if resolve_claude_command().is_some() {
-        CliState::Ready
-    } else {
-        CliState::Missing
-    }
+    cli_state("claude")
 }
 
 fn auth_state_from_success(success: bool) -> AuthState {
@@ -272,7 +254,7 @@ fn exit_detail(status: std::process::ExitStatus) -> Option<String> {
 }
 
 fn probe_auth_command(
-    executable: Option<PathBuf>,
+    executable: Option<TrustedCli>,
     arguments: &[&str],
     timeout: Duration,
 ) -> AuthProbe {
@@ -283,7 +265,7 @@ fn probe_auth_command(
             detail: Some("실행 파일을 찾지 못했습니다.".to_string()),
         };
     };
-    let mut command = executable_command(&executable);
+    let mut command = Command::new(executable.path());
     command.args(arguments).stdin(Stdio::null());
     match command_output_with_timeout(command, timeout) {
         Ok(output) => AuthProbe {
@@ -306,20 +288,6 @@ pub fn probe_codex_auth(timeout: Duration) -> AuthProbe {
 
 pub fn probe_claude_auth(timeout: Duration) -> AuthProbe {
     probe_auth_command(resolve_claude_command(), &["auth", "status"], timeout)
-}
-
-fn executable_command(path: &Path) -> Command {
-    let extension = path
-        .extension()
-        .and_then(|value| value.to_str())
-        .unwrap_or_default();
-    if extension.eq_ignore_ascii_case("cmd") || extension.eq_ignore_ascii_case("bat") {
-        let mut command = Command::new("cmd.exe");
-        command.args(["/D", "/C"]).arg(path);
-        command
-    } else {
-        Command::new(path)
-    }
 }
 
 fn write_rpc(stdin: &mut impl Write, message: &Value) -> Result<(), String> {
@@ -407,9 +375,10 @@ pub fn capture_codex(
     history_dir: &Path,
     timeout: Duration,
 ) -> Result<Value, String> {
-    let executable =
-        resolve_codex_command().ok_or_else(|| "Codex CLI를 찾을 수 없습니다.".to_string())?;
-    let mut command = executable_command(&executable);
+    let executable = resolve_codex_command().ok_or_else(|| {
+        "Codex CLI의 승인된 파일을 확인할 수 없습니다. 설정에서 다시 지정해 주세요.".to_string()
+    })?;
+    let mut command = Command::new(executable.path());
     command
         .args(["app-server", "--listen", "stdio://"])
         .stdin(Stdio::piped())
@@ -607,9 +576,10 @@ pub fn capture_claude(
     history_dir: &Path,
     timeout: Duration,
 ) -> Result<Value, String> {
-    let executable =
-        resolve_claude_command().ok_or_else(|| "Claude Code를 찾을 수 없습니다.".to_string())?;
-    let mut command = executable_command(&executable);
+    let executable = resolve_claude_command().ok_or_else(|| {
+        "Claude Code를 찾을 수 없습니다.".to_string()
+    })?;
+    let mut command = Command::new(executable.path());
     command.arg("/usage");
     let output = command_output_with_timeout(command, timeout)?;
     let raw = format!(
@@ -714,30 +684,32 @@ mod tests {
         assert!(!is_protected_codex_desktop_resource(standalone));
     }
 
-    #[cfg(windows)]
     #[test]
-    fn windows_command_search_prefers_real_launchers() {
-        assert_eq!(
-            path_candidate_names("codex"),
-            ["codex.exe", "codex.cmd", "codex.bat"]
-        );
-        assert_eq!(path_candidate_names("codex.exe"), ["codex.exe"]);
+    fn approved_identity_rejects_change_or_removal_without_fallback() {
+        let folder = std::env::temp_dir().join(format!(
+            "usage-monitor-cli-identity-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("codex.exe");
+        std::fs::write(&path, b"MZ-approved-fixture").unwrap();
+        let cli = inspect_trusted_cli("codex", &path).unwrap();
+        let approval = json!({ "path": cli.path(), "sha256": cli.sha256() });
+        drop(cli);
+        assert!(resolve_approved_cli("codex", &approval).is_some());
+        assert!(resolve_approved_cli("claude", &approval).is_none());
+        assert!(resolve_approved_cli("codex", &json!({})).is_none());
+        std::fs::write(&path, b"MZ-modified-fixture").unwrap();
+        assert!(resolve_approved_cli("codex", &approval).is_none());
+        std::fs::remove_file(&path).unwrap();
+        assert!(resolve_approved_cli("codex", &approval).is_none());
+        std::fs::remove_dir(&folder).unwrap();
     }
 
-    #[cfg(windows)]
     #[test]
-    fn windows_command_search_skips_extensionless_npm_shims() {
-        let npm_bin = Path::new(r"C:\Users\tester\AppData\Roaming\npm");
-        for command in ["codex", "claude"] {
-            assert!(
-                !is_launchable_command_path(&npm_bin.join(command)),
-                "{command}의 확장자 없는 Unix shim은 Windows에서 실행하면 안 됩니다.",
-            );
-            assert!(
-                is_launchable_command_path(&npm_bin.join(format!("{command}.cmd"))),
-                "{command}.cmd Windows 런처를 사용해야 합니다.",
-            );
-        }
+    fn absolute_native_path_is_required() {
+        assert!(inspect_trusted_cli("codex", Path::new("codex.exe")).is_err());
+        assert!(inspect_trusted_cli("codex", Path::new("codex.cmd")).is_err());
     }
 
     #[test]
