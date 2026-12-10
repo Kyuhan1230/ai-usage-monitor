@@ -496,6 +496,20 @@ pub fn postpone_pending_on_close(app: &AppHandle) {
     }
 }
 
+const UPDATE_VERIFICATION_FAILED: &str =
+    "업데이트 파일을 검증하지 못해 설치하지 않았습니다. 현재 버전은 그대로 유지됩니다.";
+
+fn install_error_message(error: tauri_plugin_updater::Error) -> String {
+    match error {
+        tauri_plugin_updater::Error::SignedVersionMismatch { .. }
+        | tauri_plugin_updater::Error::MissingSignedVersion
+        | tauri_plugin_updater::Error::Minisign(_)
+        | tauri_plugin_updater::Error::Base64(_)
+        | tauri_plugin_updater::Error::SignatureUtf8(_) => UPDATE_VERIFICATION_FAILED.to_owned(),
+        other => other.to_string(),
+    }
+}
+
 pub async fn install_update(
     app: AppHandle,
     expected_version: String,
@@ -551,7 +565,7 @@ pub async fn install_update(
             },
         )
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(install_error_message)?;
 
     let _ = on_progress.send(UpdateProgress {
         event: "installed".into(),
@@ -565,6 +579,30 @@ pub async fn install_update(
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn production_updater_requires_a_signed_version_and_refuses_downgrades() {
+        let config: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        assert_eq!(config["plugins"]["updater"]["requireSignedVersion"], true);
+        assert_eq!(config["plugins"]["updater"]["allowDowngrades"], false);
+    }
+
+    #[test]
+    fn updater_explains_rejected_signatures_without_showing_external_values() {
+        use tauri_plugin_updater::Error;
+        let mismatch = Error::SignedVersionMismatch {
+            signed: "1.2.17".to_owned(),
+            announced: "1.2.18".to_owned(),
+        };
+        for error in [
+            mismatch,
+            Error::MissingSignedVersion,
+            Error::SignatureUtf8("untrusted input".to_owned()),
+        ] {
+            assert_eq!(install_error_message(error), UPDATE_VERIFICATION_FAILED);
+        }
+    }
 
     #[test]
     fn automatic_checks_wait_for_the_daily_cooldown_but_manual_checks_do_not() {
