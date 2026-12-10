@@ -1,0 +1,61 @@
+name: Isolated Windows installer smoke
+on:
+  push:
+    branches: [test/isolated-windows-installer]
+permissions:
+  actions: read
+jobs:
+  installer:
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - name: Download pinned build and verify archive digest
+        shell: pwsh
+        env:
+          READ_ARTIFACT_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $zip = Join-Path $env:RUNNER_TEMP candidate.zip
+          curl.exe --fail --silent --show-error --location -H "Authorization: Bearer $env:READ_ARTIFACT_TOKEN" -o "$zip" "https://api.github.com/repos/Kyuhan1230/ai-usage-monitor/actions/artifacts/16415103378/zip"
+          if ($LASTEXITCODE -ne 0) { throw 'Artifact download failed' }
+          if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne '2dad9c357421d633c5002cfc280a556936a9541b06af3ea073d1e8f6e9f5b8ab') { throw 'Archive digest mismatch' }
+          Expand-Archive -LiteralPath $zip -DestinationPath (Join-Path $env:RUNNER_TEMP candidate)
+          Write-Output 'Verified immutable artifact 16415103378, run 48566971995, head 373a0f3ee728e6dc1bca45bd8bc026d2efdfecd0'
+      - name: Install, run without provider credentials, and uninstall
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Invoke-CheckedProcess($File, $Arguments) {
+            $p = Start-Process -FilePath $File -ArgumentList $Arguments -PassThru -WindowStyle Hidden
+            if (-not $p.WaitForExit(90000)) { Stop-Process -Id $p.Id -Force; throw 'Installer or uninstaller timed out' }
+            if ($p.ExitCode -ne 0) { throw "Installer or uninstaller exit code: $($p.ExitCode)" }
+          }
+          $files = @(Get-ChildItem (Join-Path $env:RUNNER_TEMP candidate) -File -Recurse -Filter '*-setup.exe')
+          if ($files.Count -ne 1) { throw 'Expected exactly one installer' }
+          $setup = $files[0].FullName
+          Write-Output "Installer SHA-256: $((Get-FileHash -LiteralPath $setup).Hash)"
+          Write-Output "Windows publisher signature: $((Get-AuthenticodeSignature -FilePath $setup).Status)"
+          $target = Join-Path $env:LOCALAPPDATA 'Programs\UsageMonitorSmoke'
+          if (Test-Path -LiteralPath $target) { throw 'Expected clean test install directory' }
+          foreach ($entry in @('.codex\auth.json','.claude\.credentials.json')) {
+            if (Test-Path -LiteralPath (Join-Path $env:USERPROFILE $entry)) { throw 'Unexpected provider credentials on test runner' }
+          }
+          Invoke-CheckedProcess $setup "/S /D=$target"
+          $app = Join-Path $target 'codex-claude-usage.exe'
+          $uninstall = Join-Path $target 'uninstall.exe'
+          if (!(Test-Path -LiteralPath $app) -or !(Test-Path -LiteralPath $uninstall)) { throw 'Install did not produce app and uninstaller' }
+          Write-Output 'PASS: clean silent per-user install'
+          $running = $null
+          try {
+            $running = Start-Process -FilePath $app -PassThru -WindowStyle Hidden
+            if ($running.WaitForExit(12000)) { throw "App exited during observation: $($running.ExitCode)" }
+            Write-Output 'PASS: installed executable remained running for 12 seconds'
+          } finally {
+            if ($running -and !$running.HasExited) { Stop-Process -Id $running.Id; $null = $running.WaitForExit(10000) }
+            Invoke-CheckedProcess $uninstall '/S'
+            for ($i=0; $i -lt 30 -and (Test-Path -LiteralPath $app); $i++) { Start-Sleep -Milliseconds 500 }
+            if (Test-Path -LiteralPath $app) { throw 'Uninstall left the executable at the install location' }
+            Write-Output 'PASS: uninstall removed the application executable'
+          }
+          Write-Output 'Not assessed: GUI/taskbar, egress, file I/O, signed updater, actual provider login'
