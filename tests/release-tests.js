@@ -27,45 +27,34 @@ const cargoToml = fs.readFileSync(path.join(__dirname, "..", "src-tauri", "Cargo
 assert.strictEqual(packageJson.productName, "Codex Claude Usage");
 assert.strictEqual(tauriConfig.productName, "Codex Claude Usage");
 assert.match(cargoToml, /ProductName = "Codex Claude Usage"/);
-assert.match(releaseWorkflow, /Codex Claude Usage \$version/);
-assert.match(releaseWorkflow, /Codex-Claude-Usage-Setup-\$version\.exe/);
-assert.match(releaseWorkflow, /release-assets\/Codex-Claude-Usage-Setup\.exe/);
-assert.match(
+const verifyCandidate = releaseWorkflow.indexOf("Verify candidate ref and version");
+const installCandidate = releaseWorkflow.indexOf("npm ci --ignore-scripts");
+assert.ok(verifyCandidate > -1 && installCandidate > verifyCandidate);
+assert.match(releaseWorkflow, /workflow_dispatch:/);
+assert.match(releaseWorkflow, /github\.ref == 'refs\/heads\/main'/);
+assert.match(releaseWorkflow, /contents: read/);
+assert.match(releaseWorkflow, /persist-credentials: false/);
+assert.match(releaseWorkflow, /git diff --exit-code -- package-lock\.json src-tauri\/Cargo\.lock/);
+const lockedInstallerCommand = "node ./node_modules/@tauri-apps/cli/tauri.js build --bundles nsis --config src-tauri/tauri.ci.conf.json -- --locked";
+assert.ok(releaseWorkflow.includes(`run: ${lockedInstallerCommand}`));
+assert.match(releaseWorkflow, /Get-FileHash -LiteralPath \$candidate -Algorithm SHA256/);
+assert.match(releaseWorkflow, /steps\.candidate\.outputs\.artifact-id/);
+assert.match(releaseWorkflow, /steps\.candidate\.outputs\.artifact-digest/);
+assert.doesNotMatch(
   releaseWorkflow,
-  /gh release upload \$env:RELEASE_TAG \$installer \$directInstaller \$signature \$manifest --clobber/,
+  /contents: write|id-token: write|pull_request_target:|workflow_run:|^\s+push:|^\s+environment:|\bsecrets\.|TAURI_SIGNING_PRIVATE_KEY|gh release|--clobber/m,
 );
-assert.match(
-  releaseWorkflow,
-  /gh release create \$env:RELEASE_TAG \$installer \$directInstaller \$signature \$manifest --draft/,
-);
-assert.match(releaseWorkflow, /"Codex-Claude-Usage-Setup\.exe",/);
-assert.match(releaseWorkflow, /releases\/latest\/download\/\$assetName/);
-assert.match(releaseWorkflow, /Latest release is missing direct installer asset/);
-assert.match(releaseWorkflow, /Published direct installer was not ready after retries/);
+for (const workflow of [releaseWorkflow, ciWorkflow]) {
+  for (const [, action] of workflow.matchAll(/^\s*uses: ([^\s#]+)/gm)) {
+    assert.match(action, /@[0-9a-f]{40}$/i);
+  }
+}
+assert.match(ciWorkflow, /test-and-build-windows:/);
+assert.match(ciWorkflow, /persist-credentials: false/);
 assert.match(
   readme,
   /href="https:\/\/github\.com\/Kyuhan1230\/ai-usage-monitor\/releases\/latest\/download\/Codex-Claude-Usage-Setup\.exe"><strong>Download for Windows<\/strong><\/a>/,
 );
-assert.match(releaseWorkflow, /Authenticode 코드 서명이 적용되지 않았습니다/);
-assert.match(releaseWorkflow, /v1\.1\.1 사용자는 현재 릴리스 설치 파일을 한 번 직접 내려받아 설치/);
-assert.match(releaseWorkflow, /--notes \$releaseNotice --generate-notes/);
-assert.match(releaseWorkflow, /Invoke-RestMethod/);
-assert.match(releaseWorkflow, /\$candidate\.version -eq \$version/);
-assert.match(releaseWorkflow, /Published manifest signature is empty/);
-assert.doesNotMatch(releaseWorkflow, /\$response\.Content \| ConvertFrom-Json/);
-assert.match(releaseWorkflow, /group: release-publication/);
-assert.match(releaseWorkflow, /environment: production-release/);
-assert.match(releaseWorkflow, /RELEASE_TAG: \$\{\{ github\.ref_name \}\}/);
-assert.strictEqual(
-  (releaseWorkflow.match(/\$\{\{ github\.ref_name \}\}/g) || []).length,
-  1,
-);
-assert.match(releaseWorkflow, /Draft release hash mismatch/);
-assert.match(releaseWorkflow, /gh release download/);
-assert.match(releaseWorkflow, /verify:updater-signature/);
-assert.match(releaseWorkflow, /Remote updater manifest verification failed/);
-assert.match(releaseWorkflow, /Remote updater signature verification failed/);
-assert.match(releaseWorkflow, /Post-publish canary/);
 assert.match(e2eWorkflow, /workflow_dispatch:/);
 assert.match(e2eWorkflow, /PREPARE_SIGNED_E2E/);
 assert.match(e2eWorkflow, /DELETE_SIGNED_E2E/);
@@ -101,7 +90,7 @@ assert.strictEqual(
   packageJson.scripts["dist:ci"],
   "tauri build --bundles nsis --config src-tauri/tauri.ci.conf.json",
 );
-assert.match(ciWorkflow, /run: npm run dist:ci/);
+assert.ok(ciWorkflow.includes(`run: ${lockedInstallerCommand}`));
 assert.doesNotMatch(ciWorkflow, /npm run dist -- --config/);
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "updater-manifest-"));
