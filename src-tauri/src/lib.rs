@@ -12,6 +12,8 @@ use crate::collector::{
     AuthProbe, CliState, capture_claude, capture_codex, claude_cli_state, codex_cli_state,
     probe_claude_auth, probe_codex_auth, resolve_claude_command, resolve_codex_command,
 };
+#[cfg(windows)]
+use crate::collector::{inspect_trusted_cli, save_cli_approval};
 use crate::storage::{data_dir, read_history, read_json, write_json};
 use serde_json::{Map, Value, json};
 use std::process::Command;
@@ -1006,65 +1008,72 @@ fn install_claude_hook(force: bool) -> Result<Value, String> {
 
 #[tauri::command]
 fn open_login_terminal(provider: String) -> Result<Value, String> {
-    let (executable, arguments, display_command) = match provider.as_str() {
-        "codex" => (
-            resolve_codex_command().ok_or_else(|| {
-                if codex_cli_state() == CliState::DesktopBundleOnly {
-                    "Codex 데스크톱 앱의 보호된 실행 파일만 감지됐습니다. 독립 실행 Codex CLI를 설치하세요."
-                        .to_string()
-                } else {
-                    "Codex CLI를 찾을 수 없습니다. 공식 설치 안내에서 CLI를 먼저 설치하세요."
-                        .to_string()
-                }
-            })?,
-            &["login"][..],
-            "codex login",
-        ),
-        "claude" => (
-            resolve_claude_command().ok_or_else(|| {
-                "Claude Code를 찾을 수 없습니다. 공식 설치 안내에서 CLI를 먼저 설치하세요."
-                    .to_string()
-            })?,
-            &["auth", "login"][..],
-            "claude auth login",
-        ),
-        _ => return Err("지원하지 않는 로그인 제공자입니다.".to_string()),
+    let (executable, arguments) = match provider.as_str() {
+        "codex" => (resolve_codex_command(), &["login"][..]),
+        "claude" => (resolve_claude_command(), &["auth", "login"][..]),
+        _ => return Err("지원하지 않는 로그인 제공자입니다.".into()),
     };
-    let quoted_path = executable.to_string_lossy().replace('\'', "''");
-    let command = format!("& '{quoted_path}' {}", arguments.join(" "));
-    Command::new("powershell.exe")
-        .args(["-NoLogo", "-NoProfile", "-NoExit", "-Command", &command])
+    let executable = executable
+        .ok_or("승인한 실행 파일을 확인할 수 없습니다. 설정에서 다시 지정해 주세요.")?;
+    let mut command = Command::new(executable.path());
+    command.args(arguments);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0000_0010); // CREATE_NEW_CONSOLE
+    }
+    command
         .spawn()
-        .map(|_| json!({"status":"opened","command":display_command}))
+        .map(|_| json!({ "status": "opened" }))
         .map_err(|error| error.to_string())
 }
 
-#[tauri::command]
-fn open_install_terminal(provider: String) -> Result<Value, String> {
-    let (script, display_command) = match provider.as_str() {
-        "codex" => (
-            "irm https://chatgpt.com/codex/install.ps1 | iex",
-            "OpenAI Codex CLI 공식 설치 프로그램",
-        ),
-        "claude" => (
-            "irm https://claude.ai/install.ps1 | iex",
-            "Anthropic Claude Code 공식 설치 프로그램",
-        ),
-        _ => return Err("지원하지 않는 CLI 제공자입니다.".to_string()),
+#[cfg(windows)]
+fn confirm_cli_approval(provider: &str, path: &std::path::Path) -> Result<(), String> {
+    use windows::{
+        Win32::UI::WindowsAndMessaging::{IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO, MessageBoxW},
+        core::{PCWSTR, w},
     };
-    Command::new("powershell.exe")
-        .args([
-            "-NoLogo",
-            "-NoProfile",
-            "-NoExit",
-            "-ExecutionPolicy",
-            "ByPass",
-            "-Command",
-            script,
-        ])
-        .spawn()
-        .map(|_| json!({"status":"opened","command":display_command}))
-        .map_err(|error| error.to_string())
+    let cli = inspect_trusted_cli(provider, path)?;
+    let message = format!(
+        "사용량 확인과 로그인에 이 프로그램을 실행합니다.\n공식 경로에서 설치한 파일인지 먼저 확인해 주세요.\n\n{}\n\nSHA-256: {}\n\n이 파일만 승인할까요?",
+        cli.path().display(),
+        cli.sha256()
+    );
+    let message: Vec<_> = message.encode_utf16().chain([0]).collect();
+    let accepted = unsafe {
+        MessageBoxW(
+            None,
+            PCWSTR(message.as_ptr()),
+            w!("사용량 모니터 · 실행 파일 확인"),
+            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+        )
+    };
+    if accepted != IDYES {
+        return Err("실행 파일 승인을 취소했습니다.".into());
+    }
+    save_cli_approval(provider, &cli)
+}
+
+#[cfg(not(windows))]
+fn confirm_cli_approval(_provider: &str, _path: &std::path::Path) -> Result<(), String> {
+    Err("실행 파일 승인은 Windows에서만 지원합니다.".into())
+}
+
+#[tauri::command]
+async fn approve_trusted_cli(
+    window: WebviewWindow,
+    provider: String,
+    path: String,
+) -> Result<(), String> {
+    if window.label() != "setup" {
+        return Err("설정 화면에서만 실행 파일을 승인할 수 있습니다.".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        confirm_cli_approval(&provider, std::path::Path::new(path.trim()))
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -1315,7 +1324,7 @@ pub fn run() {
             install_update,
             install_claude_hook,
             open_login_terminal,
-            open_install_terminal,
+            approve_trusted_cli,
             open_official_guide,
             set_launch_at_login,
             set_provider_hidden,
