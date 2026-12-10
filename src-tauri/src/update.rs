@@ -584,8 +584,10 @@ mod tests {
     fn production_updater_requires_a_signed_version_and_refuses_downgrades() {
         let config: serde_json::Value =
             serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
-        assert_eq!(config["plugins"]["updater"]["requireSignedVersion"], true);
-        assert_eq!(config["plugins"]["updater"]["allowDowngrades"], false);
+        let updater: tauri_plugin_updater::Config =
+            serde_json::from_value(config["plugins"]["updater"].clone()).unwrap();
+        assert!(updater.require_signed_version);
+        assert!(!updater.allow_downgrades);
     }
 
     #[test]
