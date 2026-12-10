@@ -45,7 +45,7 @@ assert.strictEqual(tauriConfig.productName, "Codex Claude Usage");
 assert.strictEqual(tauriConfig.build.frontendDist, "../src/ui");
 assert.deepStrictEqual(tauriConfig.app.windows, [], "백그라운드 시작 시 WebView를 만들면 안 됩니다.");
 assert.strictEqual(tauriConfig.bundle.windows.webviewInstallMode.type, "skip");
-assert.strictEqual(tauriConfig.bundle.windows.nsis.installerHooks, "./windows/hooks.nsh");
+assert(!tauriConfig.bundle.windows.nsis.installerHooks, "앱 설치 시 외부 CLI를 설치하지 않습니다.");
 assert(!JSON.stringify(packageJson).match(/electron|python|fastapi|node-pty/i));
 assert(!cargoToml.match(/reqwest|ureq|hyper|tauri-plugin-http/i));
 assert.strictEqual((cargoToml.match(/tauri-plugin-updater/g) || []).length, 1);
@@ -62,17 +62,6 @@ assert(capabilities.windows.includes("update"), "업데이트 창이 기본 capa
 assert(capabilities.permissions.includes("core:window:allow-start-resize-dragging"), "프레임 없는 Compact 창의 크기 조절 권한이 필요합니다.");
 assert(!capabilities.permissions.some((permission) => permission.startsWith("updater:")), "프런트엔드에 updater plugin 권한을 직접 열면 안 됩니다.");
 
-const nsisHooks = fs.readFileSync(path.join(root, "src-tauri", "windows", "hooks.nsh"), "utf8");
-assert(nsisHooks.includes("IfSilent cli_offer_done"), "무인 설치에서는 CLI 설치 질문을 건너뛰어야 합니다.");
-assert.strictEqual((nsisHooks.match(/MB_YESNO\|MB_DEFBUTTON2/g) || []).length, 1, "기본 설치는 Codex CLI만 선택적으로 제안해야 합니다.");
-assert(nsisHooks.includes("https://chatgpt.com/codex/install.ps1"), "OpenAI 공식 Windows 설치 스크립트만 사용해야 합니다.");
-assert(!nsisHooks.includes("https://claude.ai/install.ps1"), "Claude 설치는 Setup에서 사용자가 명시적으로 선택해야 합니다.");
-assert(nsisHooks.includes("$LOCALAPPDATA\\Programs\\OpenAI\\Codex\\bin\\codex.exe"));
-assert(nsisHooks.includes("$APPDATA\\npm\\codex.cmd"));
-assert(!/\bcodex(?:\.exe)?\s+login\b/i.test(nsisHooks), "설치 프로그램이 계정 로그인을 자동 실행하면 안 됩니다.");
-assert(!/\bclaude(?:\.exe)?\s+auth\s+login\b/i.test(nsisHooks), "설치 프로그램이 Claude 로그인을 자동 실행하면 안 됩니다.");
-assert(nsisHooks.indexOf("Push $0") < nsisHooks.indexOf("Pop $0"), "NSIS 훅은 본문이 쓰는 레지스터 값을 복원해야 합니다.");
-
 const trackedSource = [
   ...fs.readdirSync(path.join(root, "src-tauri", "src")).map((name) => path.join(root, "src-tauri", "src", name)),
   ...fs.readdirSync(ui).map((name) => path.join(ui, name)),
@@ -84,8 +73,6 @@ assert(!/setInterval\([^,]+,\s*60000\)/.test(trackedSource));
 assert.deepStrictEqual(
   [...new Set(trackedSource.match(/https?:\/\/[^"\s]+/g) || [])].sort(),
   [
-    "https://chatgpt.com/codex/install.ps1",
-    "https://claude.ai/install.ps1",
     "https://code.claude.com/docs/en/setup",
     "https://learn.chatgpt.com/docs/codex/cli",
     "https://openai.com/api/pricing/",
@@ -121,16 +108,16 @@ assert(
     && !/\.on_window_event\([\s\S]*?CloseRequested[\s\S]*?window\.hide\(\)/.test(rustEntry),
   "네이티브 닫기 요청도 WebView를 숨기지 말고 파기해야 합니다.",
 );
-assert(rustEntry.includes('"claude auth login"'), "Claude 로그인 버튼은 실제 로그인 하위 명령을 실행해야 합니다.");
+assert(rustEntry.includes('&["auth", "login"][..]'), "Claude 로그인 버튼은 실제 로그인 하위 명령을 실행해야 합니다.");
 assert(trackedSource.includes('&["login", "status"]'), "Setup은 Codex 로그인 상태를 직접 확인해야 합니다.");
 assert(trackedSource.includes('&["auth", "status"]'), "Setup은 Claude 로그인 상태를 직접 확인해야 합니다.");
 assert(rustEntry.includes("first_window = if onboarding_complete()"), "첫 실행은 Setup 온보딩을 열어야 합니다.");
 assert(rustEntry.includes('"compact"') && rustEntry.includes('"setup"'), "온보딩 완료 여부에 따른 첫 창이 필요합니다.");
 assert(rustEntry.includes("complete_onboarding"), "사용자가 첫 설정 완료 또는 나중에를 선택할 수 있어야 합니다.");
-assert(trackedSource.includes("desktop_bundle_only"), "보호된 Codex 데스크톱 번들을 독립 CLI로 오인하면 안 됩니다.");
-assert(trackedSource.includes("current_path_values"), "실행 중 설치된 CLI를 감지하려면 최신 사용자 PATH를 다시 읽어야 합니다.");
-assert(trackedSource.includes("Programs/OpenAI/Codex/bin/codex.exe"), "Codex 공식 설치 경로를 PATH와 별도로 확인해야 합니다.");
-assert(trackedSource.includes(".local/bin/claude.exe"), "Claude 공식 설치 경로를 PATH와 별도로 확인해야 합니다.");
+assert(!/where\.exe|current_path_values|open_install_terminal|ExecutionPolicy/i.test(trackedSource), "자동 CLI 검색과 설치 스크립트 실행이 없어야 합니다.");
+assert(trackedSource.includes("actual.path == recorded_path && actual.sha256 == recorded_hash"));
+assert(trackedSource.includes("is_protected_codex_desktop_resource"));
+assert(rustEntry.includes('window.label() != "setup"'));
 assert(!fs.existsSync(path.join(root, "src", "electron")));
 assert(!fs.existsSync(path.join(root, "src", "node")));
 
