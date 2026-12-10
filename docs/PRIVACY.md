@@ -27,8 +27,8 @@ Codex app-server에는 `account/rateLimits/read`만 요청한다. UI와 분석�
 - 업데이트 manifest 요청 시 GitHub에는 IP 주소, 요청 시각과 updater User-Agent 같은 일반 접속 정보가 전달될 수 있다. 고정 endpoint 요청에 앱 버전, Windows target, 사용량, 세션 내용, 인증 정보와 `~\.codex-usage-wrapper`의 로컬 파일을 추가해 전송하지 않는다.
 - 새 버전이 있어도 사용자가 **업데이트**를 누르기 전에는 설치 파일을 다운로드하지 않는다. 사용자가 동의하면 같은 GitHub Release의 Tauri 서명된 설치 파일을 내려받아 서명을 검증하고 설치한다. 자동 확인은 업데이트 창을 띄우지 않고 버전당 한 번 Windows 알림을 표시하며, 알림을 닫거나 업데이트 창에서 **나중에**를 선택해도 트레이의 업데이트 진입점은 유지한다.
 - NSIS 설치 프로그램은 WebView2 부트스트래퍼를 자동 다운로드하지 않는다. 앱은 Windows에 이미 설치된 WebView2 Runtime만 사용한다.
-- 대화형 NSIS 설치에서 Codex CLI와 Claude Code 설치 여부를 각각 확인한다. 없는 도구는 기본 선택이 **아니요**인 동의 대화상자를 표시하며, 동의한 경우에만 `https://chatgpt.com/codex/install.ps1` 또는 `https://claude.ai/install.ps1`을 실행한다. 거절하거나 설치가 실패해도 모니터 설치는 계속되며, 무인 설치(`/S`)에서는 모든 질문과 네트워크 요청을 건너뛴다.
-- Setup의 CLI 설치 버튼도 사용자의 확인을 받은 뒤 해당 공급자의 공식 설치 프로그램을 새 PowerShell 창에서 실행한다.
+- NSIS 설치 프로그램과 Setup은 CLI 설치 스크립트를 내려받거나 실행하지 않는다. Setup에서 안내를 열면 브라우저에서 공급자의 공식 설치 문서를 볼 수 있다.
+- CLI 사용 전에 사용자가 설치된 독립 실행형 Windows 실행 파일(.exe)을 선택하고 확인한다. 공급자별 `*-cli-approval.json`에는 승인한 절대 경로와 파일의 SHA-256을 로컬에 저장한다. 승인한 파일이 없어지거나 내용이 바뀌면 다른 경로에서 자동으로 찾아 실행하지 않고 재승인을 요청한다.
 - Setup을 열면 `codex login status`와 `claude auth status`를 한 번씩 실행해 인증 성공 여부를 확인한다. 계정 이메일·조직명이 포함될 수 있는 stdout/stderr는 저장하거나 UI로 전달하지 않고 즉시 버린다.
 - 설치 프로그램과 앱은 로그인을 자동 실행하지 않는다. 로그인은 사용자가 Setup의 공급자별 로그인 버튼을 누른 경우에만 시작되며 인증 정보는 각 CLI가 관리한다.
 - Codex와 Claude 사용량을 새로 확인할 때 각 CLI가 해당 공급자의 서비스와 통신할 수 있다. 이 통신과 인증 정보는 Codex CLI 및 Claude Code가 관리한다.
