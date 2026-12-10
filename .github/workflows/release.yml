@@ -1,234 +1,115 @@
+# Build only. Keep this workflow disabled until independent review.
+# Signing/publication are intentionally not implemented in GitHub Actions.
 name: Release
 
 on:
-  push:
-    tags:
-      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Expected candidate version (x.y.z; no v prefix)
+        required: true
+        type: string
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
-  group: release-publication
+  group: release-build-only
   cancel-in-progress: false
 
 jobs:
-  release-windows:
+  build-candidate:
+    if: github.ref == 'refs/heads/main'
     runs-on: windows-latest
     timeout-minutes: 60
-    environment: production-release
     env:
-      RELEASE_TAG: ${{ github.ref_name }}
-
+      EXPECTED_VERSION: ${{ inputs.version }}
     steps:
-      - name: Check out repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Check out the selected main commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Set up Node.js
-        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
-        with:
-          node-version: 22.12.0
-          cache: npm
-
-      - name: Set up Rust
-        uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable 2026-07-23
-
-      - name: Install frontend build tooling
-        run: npm ci
-
-      - name: Verify tag matches package version
-        shell: pwsh
-        run: npm run verify:release-tag -- "$env:RELEASE_TAG"
-
-      - name: Verify tagged commit is the main tip
+      - name: Verify candidate ref and version before running repository code
         shell: pwsh
         run: |
-          git fetch origin main
-          if ($LASTEXITCODE -ne 0) { throw "Fetching origin/main failed" }
-          $mainTip = git rev-parse origin/main
-          if ($LASTEXITCODE -ne 0 -or $mainTip -ne $env:GITHUB_SHA) {
-            throw "Release tag commit $env:GITHUB_SHA is not origin/main tip $mainTip"
+          $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_REF -cne 'refs/heads/main') { throw 'Release candidate must be built from main' }
+          $head = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $head -cne $env:GITHUB_SHA) { throw 'Checked-out commit mismatch' }
+          $remote = git ls-remote origin refs/heads/main
+          if ($LASTEXITCODE -ne 0 -or -not $remote) { throw 'Cannot verify remote main' }
+          if (($remote -split '\s+')[0] -cne $head) { throw 'Selected commit is no longer main tip' }
+          $v = $env:EXPECTED_VERSION
+          if ($v -cnotmatch '\A(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)\z') { throw 'Expected numeric x.y.z version' }
+          $package = Get-Content package.json -Raw | ConvertFrom-Json
+          $tauri = Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json
+          $cargo = Get-Content src-tauri/Cargo.toml -Raw
+          $cargoVersion = [regex]::Match($cargo, '(?ms)^\[package\][^\[]*?^version\s*=\s*"([^"]+)"').Groups[1].Value
+          if ($package.version -cne $v -or $tauri.version -cne $v -or $cargoVersion -cne $v) {
+            throw 'Expected version differs from package.json, Tauri config, or Cargo.toml'
           }
+
+      - name: Set up Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: 22.12.0
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
+
+      - name: Install locked frontend tooling without lifecycle scripts
+        run: npm ci --ignore-scripts
 
       - name: Run Rust and UI tests
         run: npm test
 
-      - name: Build Tauri NSIS installer
-        run: npm run dist
+      - name: Build candidate without signing keys
+        run: npm run dist:ci -- -- --locked
+
+      - name: Record exact candidate bytes for independent review
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git diff --exit-code -- package-lock.json src-tauri/Cargo.lock
+          if ($LASTEXITCODE -ne 0) { throw 'Lockfile changed during build' }
+          $files = @(Get-ChildItem src-tauri/target/release/bundle/nsis -File -Filter '*-setup.exe')
+          if ($files.Count -ne 1 -or $files[0].Length -le 0 -or $files[0].Length -gt 20MB) { throw 'Invalid installer count or size' }
+          if (($files[0].Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'Installer must be a regular file' }
+          if (Test-Path release-candidate) { throw 'Candidate directory unexpectedly already exists' }
+          New-Item -ItemType Directory release-candidate | Out-Null
+          $filename = "Codex-Claude-Usage-Setup-$env:EXPECTED_VERSION.exe"
+          $candidate = Join-Path release-candidate $filename
+          Copy-Item -LiteralPath $files[0].FullName -Destination $candidate
+          [ordered]@{
+            repository = $env:GITHUB_REPOSITORY
+            commit = $env:GITHUB_SHA
+            run_id = $env:GITHUB_RUN_ID
+            run_attempt = $env:GITHUB_RUN_ATTEMPT
+            version = $env:EXPECTED_VERSION
+            file = $filename
+            sha256 = (Get-FileHash -LiteralPath $candidate -Algorithm SHA256).Hash
+          } | ConvertTo-Json | Set-Content -LiteralPath release-candidate/candidate.json -Encoding utf8
+
+      - name: Upload immutable unsigned candidate
+        id: candidate
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned-release-candidate-${{ github.run_id }}-${{ github.run_attempt }}
+          path: release-candidate/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Record artifact identity
+        shell: pwsh
         env:
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-
-      - name: Normalize installer and updater signature
-        shell: pwsh
+          ARTIFACT_ID: ${{ steps.candidate.outputs.artifact-id }}
+          ARCHIVE_DIGEST: ${{ steps.candidate.outputs.artifact-digest }}
         run: |
-          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
-          $matches = @(Get-ChildItem src-tauri/target/release/bundle/nsis -File -Filter "*-setup.exe")
-          if ($matches.Count -ne 1) { throw "Expected one NSIS installer, found $($matches.Count)" }
-          if ($matches[0].Length -gt 20MB) { throw "Installer exceeds 20 MB: $([math]::Round($matches[0].Length / 1MB, 2)) MB" }
-          $sourceSignature = "$($matches[0].FullName).sig"
-          if (-not (Test-Path -LiteralPath $sourceSignature)) { throw "Updater signature is missing: $sourceSignature" }
-          New-Item -ItemType Directory -Force release-assets | Out-Null
-          Copy-Item -LiteralPath $matches[0].FullName -Destination "release-assets/Codex-Claude-Usage-Setup-$version.exe"
-          # README convenience alias only; latest.json keeps the versioned installer URL.
-          Copy-Item -LiteralPath $matches[0].FullName -Destination "release-assets/Codex-Claude-Usage-Setup.exe"
-          Copy-Item -LiteralPath $sourceSignature -Destination "release-assets/Codex-Claude-Usage-Setup-$version.exe.sig"
-
-      - name: Create and verify updater manifest
-        shell: pwsh
-        run: |
-          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
-          $installer = "release-assets/Codex-Claude-Usage-Setup-$version.exe"
-          $signature = "$installer.sig"
-          $manifest = "release-assets/latest.json"
-          $notes = "Codex Claude Usage $version 업데이트입니다. 업데이트 후 앱이 다시 시작되며 사용 기록은 유지됩니다."
-          npm run create:updater-manifest -- $signature $manifest $notes
-          if ($LASTEXITCODE -ne 0) { throw "Creating updater manifest failed" }
-          npm run verify:updater-manifest -- $manifest $installer $signature $env:RELEASE_TAG
-          if ($LASTEXITCODE -ne 0) { throw "Local updater manifest verification failed" }
-          npm run verify:updater-signature -- src-tauri/tauri.conf.json $installer $signature
-          if ($LASTEXITCODE -ne 0) { throw "Local updater signature verification failed" }
-
-      - name: Create or update draft GitHub Release
-        shell: pwsh
-        run: |
-          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
-          $installer = (Resolve-Path "release-assets/Codex-Claude-Usage-Setup-$version.exe").Path
-          $directInstaller = (Resolve-Path "release-assets/Codex-Claude-Usage-Setup.exe").Path
-          $signature = (Resolve-Path "release-assets/Codex-Claude-Usage-Setup-$version.exe.sig").Path
-          $manifest = (Resolve-Path "release-assets/latest.json").Path
-          $releaseNotice = @(
-            '> [!WARNING]'
-            '> 이 설치 파일은 SignPath Foundation 승인 전이므로 Authenticode 코드 서명이 적용되지 않았습니다. Windows SmartScreen에 `알 수 없는 게시자` 경고가 표시될 수 있습니다.'
-            '>'
-            '> v1.1.1에는 자동 업데이트 기능이 없습니다. v1.1.1 사용자는 현재 릴리스 설치 파일을 한 번 직접 내려받아 설치해야 하며, 이후 버전부터 앱 내 업데이트를 사용할 수 있습니다.'
-          ) -join [Environment]::NewLine
-          gh release view $env:RELEASE_TAG --json isDraft 2>$null | Out-Null
-          if ($LASTEXITCODE -eq 0) {
-            $release = gh release view $env:RELEASE_TAG --json isDraft | ConvertFrom-Json
-            if (-not $release.isDraft) { throw "Refusing to replace an already published release" }
-            gh release upload $env:RELEASE_TAG $installer $directInstaller $signature $manifest --clobber
-          } else {
-            gh release create $env:RELEASE_TAG $installer $directInstaller $signature $manifest --draft --title "Codex Claude Usage $version" --notes $releaseNotice --generate-notes
+          if ($env:ARTIFACT_ID -notmatch '^\d+$' -or $env:ARCHIVE_DIGEST -notmatch '^[a-fA-F0-9]{64}$') {
+            throw 'Artifact identity missing'
           }
-          if ($LASTEXITCODE -ne 0) { throw "Uploading release asset failed" }
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Verify draft release bytes and updater signature
-        shell: pwsh
-        run: |
-          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
-          $expected = @(
-            "Codex-Claude-Usage-Setup-$version.exe",
-            "Codex-Claude-Usage-Setup.exe",
-            "Codex-Claude-Usage-Setup-$version.exe.sig",
-            "latest.json"
-          )
-          $release = gh release view $env:RELEASE_TAG --json isDraft,assets | ConvertFrom-Json
-          if (-not $release.isDraft) { throw "Release must remain draft until verification succeeds" }
-          $actual = @($release.assets | ForEach-Object { $_.name } | Sort-Object)
-          if (Compare-Object ($expected | Sort-Object) $actual) { throw "Unexpected release assets: $($actual -join ', ')" }
-          foreach ($asset in $release.assets) {
-            if ((Get-Item "release-assets/$($asset.name)").Length -ne $asset.size) {
-              throw "Release asset size mismatch: $($asset.name)"
-            }
-          }
-
-          $remoteDir = Join-Path $env:RUNNER_TEMP 'draft-release-assets'
-          New-Item -ItemType Directory -Force $remoteDir | Out-Null
-          gh release download $env:RELEASE_TAG --dir $remoteDir
-          if ($LASTEXITCODE -ne 0) { throw "Downloading draft release assets failed" }
-          foreach ($name in $expected) {
-            $localHash = (Get-FileHash -LiteralPath "release-assets/$name" -Algorithm SHA256).Hash
-            $remoteHash = (Get-FileHash -LiteralPath (Join-Path $remoteDir $name) -Algorithm SHA256).Hash
-            if ($localHash -ne $remoteHash) { throw "Draft release hash mismatch: $name" }
-          }
-          $remoteInstaller = Join-Path $remoteDir "Codex-Claude-Usage-Setup-$version.exe"
-          $remoteSignature = "$remoteInstaller.sig"
-          $remoteManifest = Join-Path $remoteDir 'latest.json'
-          npm run verify:updater-manifest -- $remoteManifest $remoteInstaller $remoteSignature $env:RELEASE_TAG
-          if ($LASTEXITCODE -ne 0) { throw "Remote updater manifest verification failed" }
-          npm run verify:updater-signature -- src-tauri/tauri.conf.json $remoteInstaller $remoteSignature
-          if ($LASTEXITCODE -ne 0) { throw "Remote updater signature verification failed" }
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Publish completed GitHub Release
-        shell: pwsh
-        run: gh release edit $env:RELEASE_TAG --draft=false --latest
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Post-publish canary for direct Windows download
-        shell: pwsh
-        run: |
-          $assetName = 'Codex-Claude-Usage-Setup.exe'
-          $localInstaller = "release-assets/$assetName"
-          $localSize = (Get-Item -LiteralPath $localInstaller).Length
-          $expectedHash = (Get-FileHash -LiteralPath $localInstaller -Algorithm SHA256).Hash
-          $url = "https://github.com/Kyuhan1230/ai-usage-monitor/releases/latest/download/$assetName"
-          $download = Join-Path $env:RUNNER_TEMP 'latest-Codex-Claude-Usage-Setup.exe'
-          $verified = $false
-          $lastFailure = 'No response'
-          for ($attempt = 1; $attempt -le 6; $attempt++) {
-            try {
-              $latestRelease = gh api "repos/${{ github.repository }}/releases/latest" | ConvertFrom-Json
-              if ($LASTEXITCODE -ne 0) { throw "Reading the latest release failed" }
-              if ($latestRelease.tag_name -ne $env:RELEASE_TAG) {
-                throw "Latest release tag mismatch: expected $env:RELEASE_TAG, received $($latestRelease.tag_name)"
-              }
-              $directAssets = @($latestRelease.assets | Where-Object { $_.name -eq $assetName })
-              if ($directAssets.Count -ne 1) { throw "Latest release is missing direct installer asset: $assetName" }
-              if ($directAssets[0].size -ne $localSize) {
-                throw "Latest release direct installer size mismatch: $($directAssets[0].size)"
-              }
-
-              if (Test-Path -LiteralPath $download) { Remove-Item -LiteralPath $download -Force }
-              $cacheBust = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
-              Invoke-WebRequest -Uri "${url}?cachebust=$cacheBust" -OutFile $download -Headers @{ "Cache-Control" = "no-cache" }
-              $actualHash = (Get-FileHash -LiteralPath $download -Algorithm SHA256).Hash
-              if ($actualHash -eq $expectedHash) {
-                $verified = $true
-                break
-              }
-              $lastFailure = "SHA-256 mismatch: expected $expectedHash, received $actualHash"
-            } catch {
-              $lastFailure = $_.Exception.Message
-            }
-            if ($attempt -lt 6) { Start-Sleep -Seconds 10 }
-          }
-          if (-not $verified) { throw "Published direct installer was not ready after retries: $lastFailure" }
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Post-publish canary for updater manifest
-        shell: pwsh
-        run: |
-          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
-          $url = "https://github.com/Kyuhan1230/ai-usage-monitor/releases/latest/download/latest.json"
-          $manifest = $null
-          $lastFailure = "No response"
-          for ($attempt = 1; $attempt -le 6; $attempt++) {
-            try {
-              $cacheBust = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
-              $candidate = Invoke-RestMethod -Uri "${url}?cachebust=$cacheBust" -Headers @{ "Cache-Control" = "no-cache" }
-              if ($candidate.version -eq $version) {
-                $manifest = $candidate
-                break
-              }
-              $lastFailure = "Expected $version but received $($candidate.version)"
-            } catch {
-              $lastFailure = $_.Exception.Message
-            }
-            if ($attempt -lt 6) { Start-Sleep -Seconds 10 }
-          }
-          if ($null -eq $manifest) { throw "Published latest.json was not ready after retries: $lastFailure" }
-          $platform = $manifest.platforms.'windows-x86_64'
-          $expectedUrl = "https://github.com/Kyuhan1230/ai-usage-monitor/releases/download/v$version/Codex-Claude-Usage-Setup-$version.exe"
-          if ($null -eq $platform) { throw "Published manifest is missing windows-x86_64" }
-          if ($platform.url -ne $expectedUrl) { throw "Published installer URL mismatch: $($platform.url)" }
-          if ([string]::IsNullOrWhiteSpace([string]$platform.signature)) { throw "Published manifest signature is empty" }
+          Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value "Unsigned candidate artifact ID: $env:ARTIFACT_ID"
+          Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value "Artifact archive SHA-256: $env:ARCHIVE_DIGEST"
