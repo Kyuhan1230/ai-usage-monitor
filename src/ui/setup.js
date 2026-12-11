@@ -1,6 +1,6 @@
 "use strict";
 
-// 설치와 로그인은 사용자 동작으로 실행하고, 앱 전용 Claude hook은 기존 사용자 설정을 덮어쓰지 않는 범위에서 자동 연결한다.
+// CLI 설치는 공식 안내로 분리한다. 승인된 실행 파일만 로그인과 수집에 사용한다.
 
 const { deriveSetupView } = window.usageSetupView;
 const codexDetail = document.getElementById("codex-detail");
@@ -131,14 +131,11 @@ async function loadUpdateState() {
 
 function providerStatus(provider, commandState, auth, connected, ageMs) {
   const name = provider === "codex" ? "Codex CLI" : "Claude Code";
-  if (commandState === "desktop_bundle_only") {
-    return {
-      kind: "warning",
-      text: "Codex 데스크톱 앱만 있습니다. 사용량 확인에는 독립 실행 Codex CLI가 필요합니다.",
-    };
+  if (commandState === "needs_reapproval") {
+    return { kind: "warning", text: name + " 실행 파일이 변경되었거나 사라졌습니다. 확인 후 다시 지정해 주세요." };
   }
   if (commandState !== "ready") {
-    return { kind: "warning", text: `${name}가 설치되어 있지 않습니다.` };
+    return { kind: "warning", text: name + " 사용 전에 공식 설치본의 실행 파일을 지정해 주세요." };
   }
   const authState = auth && auth.state ? auth.state : "error";
   if (authState === "authenticated") {
@@ -165,8 +162,8 @@ const indeterminateSeen = { codex: 0, claude: 0 };
 function configureProviderButton(button, provider, commandReady, authState) {
   button.dataset.provider = provider;
   if (!commandReady) {
-    button.dataset.action = "install";
-    button.textContent = provider === "codex" ? "Codex 설치" : "Claude 설치";
+    button.dataset.action = "approve";
+    button.textContent = "실행 파일 지정";
     button.disabled = false;
     return;
   }
@@ -207,16 +204,17 @@ async function runProviderAction(button) {
   button.disabled = true;
   actionMessage.dataset.kind = "progress";
   try {
-    if (action === "install") {
-      const name = provider === "codex" ? "OpenAI Codex CLI" : "Anthropic Claude Code";
-      const approved = window.confirm(`${name} 공식 설치 프로그램을 실행할까요?\n\n인터넷에서 CLI를 내려받으며, 설치 진행 상황은 새 PowerShell 창에 표시됩니다.`);
-      if (!approved) {
-        actionMessage.textContent = "CLI 설치를 취소했습니다.";
+    if (action === "approve") {
+      const exe = provider === "codex" ? "codex.exe" : "claude.exe";
+      const path = window.prompt(exe + "의 전체 경로를 입력하세요. 공식 설치본만 지정하고 .cmd/.bat 파일은 사용하지 마세요.");
+      if (!path || !path.trim()) {
+        actionMessage.textContent = "실행 파일 지정을 취소했습니다.";
         actionMessage.dataset.kind = "warning";
         return;
       }
-      await window.usageApp.installProvider(provider);
-      actionMessage.textContent = `${name} 설치 창을 열었습니다. 설치가 끝나면 '상태 다시 확인'을 누르세요.`;
+      await window.usageApp.approveTrustedCli(provider, path);
+      await refresh(false);
+      actionMessage.textContent = "승인한 실행 파일을 저장했습니다.";
     } else {
       if (provider === "codex") {
         await window.usageApp.openCodexLogin();
@@ -496,6 +494,18 @@ activityMonitoring.addEventListener("change", async () => {
     activityMonitoring.disabled = false;
   }
 });
+for (const provider of ["codex", "claude"]) {
+  document.getElementById(provider + "-official-guide").addEventListener("click", async () => {
+    try {
+      await window.usageApp.openOfficialGuide(provider);
+      actionMessage.textContent = "공식 설치 안내를 열었습니다. 설치는 직접 진행해 주세요.";
+      actionMessage.dataset.kind = "ok";
+    } catch (error) {
+      actionMessage.textContent = "공식 설치 안내를 열지 못했습니다: " + String(error);
+      actionMessage.dataset.kind = "error";
+    }
+  });
+}
 refreshButton.addEventListener("click", () => refresh(false));
 collectButton.addEventListener("click", () => refresh(true));
 completeButton.addEventListener("click", () => finishOnboarding(false));
