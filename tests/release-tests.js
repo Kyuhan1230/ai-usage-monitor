@@ -12,9 +12,9 @@ const releaseWorkflow = fs.readFileSync(
   path.join(__dirname, "..", ".github", "workflows", "release.yml"),
   "utf8",
 );
-const e2eWorkflow = fs.readFileSync(
-  path.join(__dirname, "..", ".github", "workflows", "updater-e2e-release.yml"),
-  "utf8",
+assert.ok(
+  !fs.existsSync(path.join(__dirname, "..", ".github", "workflows", "updater-e2e-release.yml")),
+  "The legacy updater test must not create public releases",
 );
 const ciWorkflow = fs.readFileSync(
   path.join(__dirname, "..", ".github", "workflows", "ci.yml"),
@@ -55,37 +55,6 @@ assert.match(
   readme,
   /href="https:\/\/github\.com\/Kyuhan1230\/ai-usage-monitor\/releases\/latest\/download\/Codex-Claude-Usage-Setup\.exe"><strong>Download for Windows<\/strong><\/a>/,
 );
-assert.match(e2eWorkflow, /workflow_dispatch:/);
-assert.match(e2eWorkflow, /PREPARE_SIGNED_E2E/);
-assert.match(e2eWorkflow, /DELETE_SIGNED_E2E/);
-assert.match(e2eWorkflow, /updater-e2e-\$\{\{ github\.run_id \}\}/);
-assert.match(e2eWorkflow, /--prerelease/);
-assert.match(e2eWorkflow, /--latest=false/);
-assert.match(e2eWorkflow, /refs\/heads\/main/);
-assert.doesNotMatch(e2eWorkflow, /if \('\$\{\{ github\.ref \}\}'/);
-assert.match(e2eWorkflow, /origin\/main tip/);
-assert.match(e2eWorkflow, /E2E_SEED_VERSION=\$baseVersion-e2e\.0/);
-assert.match(e2eWorkflow, /tauri signer generate/);
-assert.match(e2eWorkflow, /E2E_PUBLIC_KEY=\$publicKey/);
-assert.doesNotMatch(e2eWorkflow, /ToBase64String/);
-assert.doesNotMatch(e2eWorkflow, /secrets\.TAURI_SIGNING_PRIVATE_KEY/);
-assert.match(e2eWorkflow, /local\.codex-claude-usage\.e2e/);
-assert.strictEqual(
-  (e2eWorkflow.match(/mainBinaryName = 'codex-claude-usage-e2e'/g) || []).length,
-  2,
-);
-assert.match(e2eWorkflow, /--features updater-e2e/);
-assert.match(
-  fs.readFileSync(path.join(__dirname, "..", "src-tauri", "src", "storage.rs"), "utf8"),
-  /cfg\(feature = "updater-e2e"\)[\s\S]*codex-claude-usage-updater-e2e/,
-);
-assert.match(e2eWorkflow, /verify:updater-signature/);
-assert.match(e2eWorkflow, /latest-e2e\.json/);
-assert.match(e2eWorkflow, /Production latest changed/);
-assert.match(e2eWorkflow, /Remote E2E asset hash mismatch/);
-assert.match(e2eWorkflow, /Remote E2E updater signature verification failed/);
-assert.match(e2eWorkflow, /gh release delete/);
-assert.match(e2eWorkflow, /group: release-publication/);
 assert.strictEqual(
   packageJson.scripts["dist:ci"],
   "tauri build --bundles nsis --config src-tauri/tauri.ci.conf.json",

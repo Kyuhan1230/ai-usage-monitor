@@ -30,3 +30,24 @@
 
 - Windows 업데이트는 서명된 NSIS 실행 파일(.exe)만 사용합니다. 사용하지 않는 ZIP 압축 해제 기능을 제외했습니다. 격리된 Windows에서 테스트 키로 서명한 .exe 업데이트의 정상 처리와 ZIP 거부를 확인하기 전에는 배포하지 않습니다.
 - Windows 의존성에서 rustls 0.23.46과 cookie 0.18.3을 확인했습니다. Cargo.lock의 glib 경고는 Windows 대상 의존성에는 해당하지 않지만, 다른 운영체제의 빌드 안전성을 뜻하지 않습니다.
+
+## Release approval record
+
+Before production signing, have an independent reviewer record the exact reviewed
+workflow ref and commit, successful run ID and attempt, immutable artifact ID,
+archive SHA-256, unsigned installer SHA-256, and approved version outside the
+candidate bundle. The signing environment must obtain these approved values
+independently, redownload the named artifact and stop on value mismatch. Do not
+run the installer, candidate scripts, npm, or a candidate-provided verifier in
+the key-bearing environment. If Authenticode changes the file, record the final
+installer SHA-256 and apply the updater signature only after that change. The
+publisher must not hold the updater key; verify final installer bytes, signed
+version and manifest before making a staged release visible. Keep publication
+paused if independent approval or verification is unavailable.
+
+For offline checking (outside the signing environment), the verifier requires a
+trusted updater public-key config, the final installer, its detached signature,
+and the independently approved version. Example:
+`npm run verify:updater-signature -- trusted-config.json installer.exe installer.exe.sig 1.2.18`.
+A valid signature alone is not sufficient: missing, duplicate, invalid, or
+mismatched signed version metadata fails the verifier.

@@ -1,5 +1,7 @@
 # Windows 코드 서명 설정
 
+> Production automation is paused. Follow [RELEASE_SECURITY.md](RELEASE_SECURITY.md) for the current security boundary. The historical setup below does not authorize adding keys to a build job or re-enabling the release workflow.
+
 ## Tauri updater 서명
 
 Tauri updater 서명은 Windows 게시자를 표시하는 Authenticode와 별개다. updater 기능은 이 서명을 필수로 검증한다.

@@ -1085,11 +1085,39 @@ fn open_official_guide(provider: String) -> Result<(), String> {
         "claude" => "https://code.claude.com/docs/en/setup",
         _ => return Err("지원하지 않는 설치 안내 제공자입니다.".to_string()),
     };
-    Command::new("explorer.exe")
-        .arg(url)
-        .spawn()
-        .map(|_| ())
-        .map_err(|error| error.to_string())
+    open_https_guide(url)
+}
+
+#[cfg(windows)]
+fn open_https_guide(url: &str) -> Result<(), String> {
+    use windows::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+    use windows::core::{PCWSTR, w};
+
+    let url = url
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect::<Vec<_>>();
+    // The caller supplies a fixed HTTPS URL; there is no executable name lookup.
+    let result = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            PCWSTR(url.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if result.0 as isize > 32 {
+        Ok(())
+    } else {
+        Err("Could not open the official guide.".into())
+    }
+}
+
+#[cfg(not(windows))]
+fn open_https_guide(_url: &str) -> Result<(), String> {
+    Err("Opening the official guide is supported only on Windows.".into())
 }
 
 #[tauri::command]
