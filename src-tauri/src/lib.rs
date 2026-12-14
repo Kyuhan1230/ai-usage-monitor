@@ -19,7 +19,7 @@ use serde_json::{Map, Value, json};
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::ipc::Channel;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -32,7 +32,7 @@ struct RuntimeState {
     window: Mutex<WindowState>,
     provider_auth: Mutex<ProviderAuthCache>,
     last_alert_signature: Mutex<String>,
-    last_collection_ms: Mutex<i64>,
+    last_claude_collection_ms: Mutex<i64>,
 }
 
 #[derive(Clone, Default)]
@@ -58,14 +58,15 @@ impl Default for RuntimeState {
             }),
             provider_auth: Mutex::new(ProviderAuthCache::default()),
             last_alert_signature: Mutex::new(stored_notification_signature()),
-            last_collection_ms: Mutex::new(0),
+            last_claude_collection_ms: Mutex::new(0),
         }
     }
 }
 
 const ACTIVITY_CHECK_INTERVAL: Duration = Duration::from_secs(60);
+const CODEX_REFRESH_INTERVAL: Duration = Duration::from_secs(180);
 const AUTH_PROBE_TIMEOUT: Duration = Duration::from_secs(25);
-const AUTO_REFRESH_COOLDOWN_MS: i64 = 5 * 60 * 1000;
+const CLAUDE_REFRESH_COOLDOWN_MS: i64 = 5 * 60 * 1000;
 const UPDATE_MONITOR_MAX_SLEEP: Duration = Duration::from_secs(60 * 60);
 const UPDATE_MONITOR_BUSY_SLEEP: Duration = Duration::from_secs(60);
 const UPDATE_MONITOR_ERROR_SLEEP: Duration = Duration::from_secs(15 * 60);
@@ -83,10 +84,15 @@ fn activity_monitoring_enabled() -> bool {
 fn monitoring_snapshot() -> Value {
     json!({
         "enabled": activity_monitoring_enabled(),
-        "mode": "local_session_activity",
+        "mode": "codex_periodic_claude_activity",
+        "codexIntervalMs": CODEX_REFRESH_INTERVAL.as_millis() as u64,
         "checkIntervalMs": ACTIVITY_CHECK_INTERVAL.as_millis() as u64,
-        "minimumRefreshIntervalMs": AUTO_REFRESH_COOLDOWN_MS,
+        "minimumRefreshIntervalMs": CLAUDE_REFRESH_COOLDOWN_MS,
     })
+}
+
+fn codex_refresh_due(next_check: Option<Instant>, now: Instant) -> bool {
+    next_check.is_none_or(|deadline| now >= deadline)
 }
 
 fn has_new_activity(previous: Option<u64>, current: Option<u64>) -> bool {
@@ -97,8 +103,8 @@ fn has_new_activity(previous: Option<u64>, current: Option<u64>) -> bool {
     }
 }
 
-fn auto_refresh_cooldown_elapsed(last_collection_ms: i64, now_ms: i64) -> bool {
-    now_ms - last_collection_ms >= AUTO_REFRESH_COOLDOWN_MS
+fn claude_refresh_cooldown_elapsed(last_claude_collection_ms: i64, now_ms: i64) -> bool {
+    now_ms - last_claude_collection_ms >= CLAUDE_REFRESH_COOLDOWN_MS
 }
 
 fn automatic_refresh_decision(
@@ -520,8 +526,15 @@ fn notify_alerts(app: &AppHandle, report: &Value) {
 }
 
 fn refresh_all(app: &AppHandle) -> Value {
+    refresh_providers(app, true, true, false)
+}
+
+fn refresh_providers(app: &AppHandle, codex: bool, claude: bool, automatic: bool) -> Value {
     let state = app.state::<RuntimeState>();
     let _guard = state.refresh_guard.lock().expect("refresh lock");
+    if automatic && !activity_monitoring_enabled() {
+        return snapshot_value(app);
+    }
     *state.refresh.lock().expect("refresh state lock") =
         json!({"state":"running","completedAt":Value::Null,"errors":{}});
     let directory = data_dir();
@@ -529,8 +542,10 @@ fn refresh_all(app: &AppHandle) -> Value {
     let codex_status = directory.join("status.json");
     let claude_status = directory.join("claude-status.json");
     // 이 앱에서 숨긴 공급자는 CLI를 아예 실행하지 않는다.
-    let codex_ready = codex_cli_state() == CliState::Ready && !is_hidden("codex");
-    let claude_ready = claude_cli_state() == CliState::Ready && !is_hidden("claude");
+    let codex = codex && !is_hidden("codex");
+    let claude = claude && !is_hidden("claude");
+    let codex_ready = codex && codex_cli_state() == CliState::Ready;
+    let claude_ready = claude && claude_cli_state() == CliState::Ready;
     let (codex_result, claude_result) = std::thread::scope(|scope| {
         let codex = codex_ready.then(|| {
             scope.spawn(|| capture_codex(&codex_status, &history_dir, Duration::from_secs(20)))
@@ -576,43 +591,68 @@ fn refresh_all(app: &AppHandle) -> Value {
         "completedAt": chrono::Utc::now().to_rfc3339(),
         "errors": errors
     });
-    *state
-        .last_collection_ms
-        .lock()
-        .expect("collection state lock") = chrono::Utc::now().timestamp_millis();
+    if claude {
+        *state
+            .last_claude_collection_ms
+            .lock()
+            .expect("collection state lock") = chrono::Utc::now().timestamp_millis();
+    }
     update_usage_tray(app);
     snapshot_value(app)
 }
 
 fn start_activity_monitor(app: AppHandle) {
     thread::spawn(move || {
-        let mut last_activity = usage::latest_session_activity_ms();
+        let mut last_activity = usage::latest_claude_session_activity_ms();
         let mut pending_activity = false;
+        let mut next_codex_check = None;
+        let mut next_claude_scan = Instant::now() + ACTIVITY_CHECK_INTERVAL;
         loop {
-            thread::sleep(ACTIVITY_CHECK_INTERVAL);
+            let wake = next_codex_check.map_or(next_claude_scan, |deadline: Instant| {
+                deadline.min(next_claude_scan)
+            });
+            thread::sleep(wake.saturating_duration_since(Instant::now()));
+            let now = Instant::now();
+            let scan_due = now >= next_claude_scan;
+            if scan_due {
+                next_claude_scan = now + ACTIVITY_CHECK_INTERVAL;
+            }
             if !activity_monitoring_enabled() {
                 pending_activity = false;
+                next_codex_check = None;
                 continue;
             }
-            let current_activity = usage::latest_session_activity_ms();
-            let changed = has_new_activity(last_activity, current_activity);
-            last_activity = current_activity.or(last_activity);
-            let now_ms = chrono::Utc::now().timestamp_millis();
-            let last_collection = *app
-                .state::<RuntimeState>()
-                .last_collection_ms
-                .lock()
-                .expect("collection state lock");
-            let (next_pending, should_refresh) = automatic_refresh_decision(
-                pending_activity,
-                changed,
-                auto_refresh_cooldown_elapsed(last_collection, now_ms),
-            );
-            pending_activity = next_pending;
-            if !should_refresh {
-                continue;
+
+            // Schedule from the start of the attempt, including failed attempts.
+            // An idle session, wall-clock changes or an unchanged percentage cannot block it.
+            let codex_due = codex_refresh_due(next_codex_check, now);
+            if codex_due {
+                next_codex_check = Some(now + CODEX_REFRESH_INTERVAL);
             }
-            refresh_all(&app);
+            let codex = codex_due && !is_hidden("codex") && codex_cli_state() == CliState::Ready;
+
+            let mut claude = false;
+            if scan_due && !is_hidden("claude") {
+                let current_activity = usage::latest_claude_session_activity_ms();
+                let changed = has_new_activity(last_activity, current_activity);
+                last_activity = current_activity.or(last_activity);
+                let last_collection = *app
+                    .state::<RuntimeState>()
+                    .last_claude_collection_ms
+                    .lock()
+                    .expect("collection state lock");
+                (pending_activity, claude) = automatic_refresh_decision(
+                    pending_activity,
+                    changed,
+                    claude_refresh_cooldown_elapsed(
+                        last_collection,
+                        chrono::Utc::now().timestamp_millis(),
+                    ),
+                );
+            }
+            if codex || claude {
+                refresh_providers(&app, codex, claude, true);
+            }
         }
     });
 }
@@ -663,7 +703,7 @@ fn set_activity_monitoring(enabled: bool) -> Result<Value, String> {
     let value = json!({
         "schemaVersion": 1,
         "enabled": enabled,
-        "mode": "local_session_activity",
+        "mode": "codex_periodic_claude_activity",
         "updatedAt": chrono::Utc::now().to_rfc3339(),
     });
     write_json(&data_dir().join("monitoring.json"), &value)?;
@@ -1399,6 +1439,20 @@ mod tests {
     }
 
     #[test]
+    fn codex_periodic_refresh_does_not_require_session_activity() {
+        let now = Instant::now();
+        assert!(codex_refresh_due(None, now));
+        assert_eq!(CODEX_REFRESH_INTERVAL, Duration::from_secs(180));
+        let next = now + CODEX_REFRESH_INTERVAL;
+        assert!(!codex_refresh_due(
+            Some(next),
+            now + Duration::from_secs(179)
+        ));
+        assert!(codex_refresh_due(Some(next), next));
+        assert!(codex_refresh_due(Some(next), next + Duration::from_secs(1)));
+    }
+
+    #[test]
     fn activity_monitor_requires_a_new_or_changed_session_file() {
         assert!(!has_new_activity(None, None));
         assert!(has_new_activity(None, Some(10)));
@@ -1408,13 +1462,13 @@ mod tests {
 
     #[test]
     fn automatic_collection_respects_the_cooldown() {
-        assert!(!auto_refresh_cooldown_elapsed(
+        assert!(!claude_refresh_cooldown_elapsed(
             1_000,
-            1_000 + AUTO_REFRESH_COOLDOWN_MS - 1
+            1_000 + CLAUDE_REFRESH_COOLDOWN_MS - 1
         ));
-        assert!(auto_refresh_cooldown_elapsed(
+        assert!(claude_refresh_cooldown_elapsed(
             1_000,
-            1_000 + AUTO_REFRESH_COOLDOWN_MS
+            1_000 + CLAUDE_REFRESH_COOLDOWN_MS
         ));
         assert_eq!(
             automatic_refresh_decision(false, true, false),
