@@ -257,12 +257,8 @@ fn latest_modified_ms(roots: &[&Path]) -> Option<u64> {
         .max()
 }
 
-pub fn latest_session_activity_ms() -> Option<u64> {
-    let base = home_dir();
-    latest_modified_ms(&[
-        &base.join(".codex").join("sessions"),
-        &base.join(".claude").join("projects"),
-    ])
+pub fn latest_claude_session_activity_ms() -> Option<u64> {
+    latest_modified_ms(&[&home_dir().join(".claude").join("projects")])
 }
 
 fn scan_provider(

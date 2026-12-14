@@ -19,7 +19,7 @@ Codex Claude Usage는 사용자의 PC에서 동작하는 로컬 사용량 모니
 
 statusLine 입력과 `/usage` 출력 원문은 분석 히스토리에 저장하지 않는다. 분석 파일에는 제공자, 모델명, 날짜별 토큰 합계, 한도 비율과 계산 결과만 기록하며 프롬프트와 응답 본문을 복사하지 않는다.
 
-Codex app-server에는 `account/rateLimits/read`만 요청한다. UI와 분석에 쓰지 않는 `account/usage/read` 응답은 요청하거나 저장하지 않는다.
+Codex app-server에는 `account/rateLimits/read`만 요청한다. Setup에서 사용량 자동 확인을 켜면 앱이 실행 중일 때 Codex 사용 여부와 관계없이 3분마다 이 요청을 한 번 보낸다. UI와 분석에 쓰지 않는 `account/usage/read` 응답은 요청하거나 저장하지 않는다.
 
 ## 네트워크 통신
 
