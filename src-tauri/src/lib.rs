@@ -1405,7 +1405,10 @@ mod tests {
         assert!(codex_refresh_due(None, now));
         assert_eq!(CODEX_REFRESH_INTERVAL, Duration::from_secs(180));
         let next = now + CODEX_REFRESH_INTERVAL;
-        assert!(!codex_refresh_due(Some(next), now + Duration::from_secs(179)));
+        assert!(!codex_refresh_due(
+            Some(next),
+            now + Duration::from_secs(179)
+        ));
         assert!(codex_refresh_due(Some(next), next));
         assert!(codex_refresh_due(Some(next), next + Duration::from_secs(1)));
     }
