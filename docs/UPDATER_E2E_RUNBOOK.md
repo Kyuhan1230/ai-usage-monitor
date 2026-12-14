@@ -1,5 +1,7 @@
 # Signed updater E2E 실행 절차
 
+> Historical record only. The public updater E2E workflow is retired by this change. Do not run it from an old ref. Use a private isolated Windows environment, throwaway keys, and a loopback update endpoint; do not publish test installers or change production releases. The old procedure below is not an instruction to deploy.
+
 작성일: 2026-07-23
 대상 릴리스: `1.2.3`
 

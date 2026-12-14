@@ -32,13 +32,13 @@
       },
       "nsis": {
         "installMode": "currentUser",
-        "displayLanguageSelector": false,
-        "installerHooks": "./windows/hooks.nsh"
+        "displayLanguageSelector": false
       }
     }
   },
   "plugins": {
     "updater": {
+      "requireSignedVersion": true,
       "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDFFOTc2NjY2ODAzQzQxNDgKUldSSVFUeUFabWFYSHFHWTdrcmRsbUNGSW9XZkZnbGNIU0RjWWR0Vjl6bnhuSStGV1ltTkFGL3EK",
       "endpoints": [
         "https://github.com/Kyuhan1230/ai-usage-monitor/releases/latest/download/latest.json"

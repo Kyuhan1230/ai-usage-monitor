@@ -5,9 +5,15 @@ use std::path::Path;
 
 fn main() -> Result<(), String> {
     let arguments = std::env::args().skip(1).collect::<Vec<_>>();
-    let [config_path, installer_path, signature_path] = arguments.as_slice() else {
+    let [
+        config_path,
+        installer_path,
+        signature_path,
+        approved_version,
+    ] = arguments.as_slice()
+    else {
         return Err(
-            "Usage: verify_updater_signature <tauri.conf.json> <installer> <signature>".into(),
+            "Usage: verify_updater_signature <trusted-tauri.conf.json> <installer> <signature> <approved-version>".into(),
         );
     };
     let config: Value = serde_json::from_str(
@@ -36,6 +42,51 @@ fn main() -> Result<(), String> {
     public_key
         .verify(&installer, &signature, false)
         .map_err(|error| error.to_string())?;
-    println!("Verified updater signature for {installer_path}.");
+    verify_signed_version(signature.trusted_comment(), approved_version)?;
+    println!("Verified updater signature and version {approved_version}.");
     Ok(())
+}
+
+// Only examine the trusted comment after cryptographic verification.
+fn verify_signed_version(comment: &str, approved: &str) -> Result<(), String> {
+    let expected = semver::Version::parse(approved)
+        .map_err(|_| "Invalid approved updater version".to_string())?;
+    let mut versions = comment
+        .split('\t')
+        .filter_map(|field| field.strip_prefix("version:"));
+    let actual = versions
+        .next()
+        .ok_or_else(|| "Missing signed updater version".to_string())?;
+    if versions.next().is_some() {
+        return Err("Duplicate signed updater version".into());
+    }
+    let actual =
+        semver::Version::parse(actual).map_err(|_| "Invalid signed updater version".to_string())?;
+    if actual != expected {
+        return Err("Signed updater version does not match approval".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::verify_signed_version;
+
+    #[test]
+    fn signed_version_has_to_match_approval() {
+        let approved = "1.2.18";
+        assert!(
+            verify_signed_version("timestamp:1\tfile:installer.exe\tversion:1.2.18", approved)
+                .is_ok()
+        );
+        for comment in [
+            "timestamp:1",
+            "version:1.2.17",
+            "version:1.2.18\tversion:1.2.18",
+            "version:",
+            "version:1.2.18+other",
+        ] {
+            assert!(verify_signed_version(comment, approved).is_err());
+        }
+    }
 }
