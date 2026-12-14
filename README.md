@@ -90,7 +90,7 @@ The project currently publishes an NSIS installer, not a portable ZIP.
 - Does **not** store authentication tokens, browser cookies, prompts, or response text.
 - Stores status, settings, history, and derived analytics under `~/.codex-usage-wrapper`.
 - Opens no local HTTP server or listening port.
-- Runs no always-on collection CLI; refreshes are manual or activity-triggered with a minimum five-minute interval.
+- Runs no always-on collection CLI; with automatic checks enabled, Codex is checked every three minutes while the app runs, and Claude remains activity-triggered (at least five minutes apart).
 - Contacts GitHub Releases to check for updates. Provider network requests are made by the respective CLIs.
 
 See [PRIVACY.md](docs/PRIVACY.md) for the complete data and network inventory.
@@ -151,8 +151,8 @@ The taskbar widget keeps a small WebView2 window open when the main window is cl
 flowchart LR
     A["Manual refresh"] --> B["One Codex app-server request"]
     A --> C["One Claude /usage fallback"]
-    D["Optional local activity detection"] --> E["At least 5 minutes apart"]
-    E --> B
+    P["Optional Codex check every 3 minutes"] --> B
+    D["Optional Claude activity detection"] --> E["At least 5 minutes apart"]
     E --> C
     F["Claude statusLine event"] --> G["Local status JSON"]
     B --> G
