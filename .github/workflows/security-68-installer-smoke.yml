@@ -1,0 +1,61 @@
+name: Security integration isolated installer smoke
+on:
+  push:
+    branches: [test/security-68-windows-smoke]
+    paths: ['.github/workflows/security-68-installer-smoke.yml']
+permissions:
+  actions: read
+jobs:
+  smoke:
+    runs-on: windows-latest
+    timeout-minutes: 7
+    steps:
+      - name: Verify and unpack exact security integration build
+        shell: pwsh
+        env:
+          ARTIFACT_READ_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = Join-Path $env:RUNNER_TEMP 'security68.zip'
+          curl.exe --fail --silent --show-error --location -H "Authorization: Bearer $env:ARTIFACT_READ_TOKEN" -o "$zip" "https://api.github.com/repos/Kyuhan1230/ai-usage-monitor/actions/artifacts/16822741900/zip"
+          if ($LASTEXITCODE -ne 0) { throw 'Download failed' }
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne '9104af7c3f82818438739cfeab182ed519caa7e49a9aa9b2e142c74c9b467b1b') { throw 'Wrong archive digest' }
+          Expand-Archive -LiteralPath $zip -DestinationPath (Join-Path $env:RUNNER_TEMP 'security68')
+          Write-Output 'PASS: archive matches security integration run 49418417529 (4b244d1)'
+      - name: Install, launch and uninstall without provider credentials
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Invoke-Checked($File, $Arguments) {
+            $proc = Start-Process -FilePath $File -ArgumentList $Arguments -PassThru
+            if (!$proc.WaitForExit(90000)) { Stop-Process -Id $proc.Id -Force; throw 'Setup or removal timed out' }
+            if ($proc.ExitCode -ne 0) { throw "Installer/uninstaller exited $($proc.ExitCode)" }
+          }
+          $files = @(Get-ChildItem (Join-Path $env:RUNNER_TEMP 'security68') -File -Recurse -Filter '*-setup.exe')
+          if ($files.Count -ne 1) { throw 'Expected one installer' }
+          foreach ($item in @('.codex\auth.json', '.claude\.credentials.json')) {
+            if (Test-Path -LiteralPath (Join-Path $env:USERPROFILE $item)) { throw 'Runner is not clean' }
+          }
+          foreach ($name in @('OPENAI_API_KEY','ANTHROPIC_API_KEY','CODEX_API_KEY','GH_TOKEN','GITHUB_TOKEN')) { Remove-Item "Env:$name" -ErrorAction SilentlyContinue }
+          $dir = Join-Path $env:LOCALAPPDATA 'Programs\UsageMonitorSmoke'
+          if (Test-Path -LiteralPath $dir) { throw 'Install folder already exists' }
+          $app = Join-Path $dir 'codex-claude-usage.exe'
+          $uninstaller = Join-Path $dir 'uninstall.exe'
+          $process = $null
+          try {
+            Invoke-Checked $files[0].FullName "/S /D=$dir"
+            if (!(Test-Path -LiteralPath $app) -or !(Test-Path -LiteralPath $uninstaller)) { throw 'Installation missing expected files' }
+            Write-Output 'PASS: per-user clean install'
+            $process = Start-Process -FilePath $app -PassThru
+            if ($process.WaitForExit(35000)) { throw "App exited: $($process.ExitCode)" }
+            Write-Output 'PASS: installed app alive for 35 seconds without credentials'
+          } finally {
+            if ($process -and !$process.HasExited) { Stop-Process -Id $process.Id; $null = $process.WaitForExit(10000) }
+            if (Test-Path -LiteralPath $uninstaller) {
+              Invoke-Checked $uninstaller '/S'
+              for ($i=0; $i -lt 30 -and (Test-Path -LiteralPath $app); $i++) { Start-Sleep -Milliseconds 500 }
+              if (Test-Path -LiteralPath $app) { throw 'Uninstall left app executable' }
+              Write-Output 'PASS: executable removed by uninstaller'
+            }
+          }
+          Write-Output 'Not assessed: local Windows Sandbox, live quota refresh, CLI approval or signed updates.'
