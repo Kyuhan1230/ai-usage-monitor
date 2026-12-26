@@ -190,6 +190,10 @@ fn publish(app: &AppHandle, tracks: &[Track; 2]) {
 fn rebuild(app: &AppHandle, index: &UsageIndex, tracks: &[Track; 2]) {
     let directory = data_dir();
     let visible = |provider: Provider| tracks[provider as usize].visible;
+    *app.state::<RuntimeState>()
+        .project_books
+        .lock()
+        .expect("projects") = Some(std::sync::Arc::new(index.books(visible)));
     let rows: Vec<_> = Provider::ALL
         .into_iter()
         .filter(|&p| visible(p))

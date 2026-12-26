@@ -57,6 +57,21 @@
     "창 크기 조절": "Resize window",
     "드래그하여 창 크기 조절": "Drag to resize window",
     "모델·날짜별 토큰": "Tokens by model and date",
+    "토큰 사용 내역": "Token usage",
+    "프로젝트": "Projects",
+    "프로젝트와 토큰 상세": "Projects and token details",
+    "날짜·모델": "Date & model",
+    "보기 선택": "Choose view",
+    "집계 기간": "Period",
+    "오늘": "Today",
+    "전체 기간": "All time",
+    "최근 7일": "Last 7 days",
+    "최근 30일": "Last 30 days",
+    "상위 경로 표시": "Show parent paths",
+    "작업 폴더": "Working folders",
+    "전체 보기": "Show all",
+    "폴더 검색": "Find a folder",
+    "집계 및 점검 기준": "How usage and review flags are calculated",
     "로컬 집계를 불러오는 중": "Loading local totals",
     "지금 다시 계산": "Recalculate now",
     "제공자 필터": "Provider filter",
@@ -336,6 +351,8 @@
   }
 
   function translateNode(node, language) {
+    // Never interpret user-provided directory or model names as UI copy.
+    if (node.parentElement?.closest("[data-literal]") || node.hasAttribute?.("data-literal")) return;
     if (node.nodeType === Node.TEXT_NODE) {
       if (!originalText.has(node)) originalText.set(node, node.nodeValue);
       node.nodeValue = language === "en" ? translateText(originalText.get(node)) : originalText.get(node);

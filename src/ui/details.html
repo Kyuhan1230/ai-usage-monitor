@@ -13,16 +13,65 @@
   <main class="page">
     <header class="hero">
       <div>
-        <p class="eyebrow">Local token details</p>
-        <h1>모델·날짜별 토큰</h1>
-        <p id="summary" class="muted">로컬 집계를 불러오는 중</p>
+        <h1>토큰 사용 내역</h1>
       </div>
+      <nav class="switch" aria-label="보기 선택">
+        <button id="show-projects" aria-pressed="true" type="button">프로젝트</button>
+        <button id="show-models" aria-pressed="false" type="button">날짜·모델</button>
+      </nav>
       <button id="refresh" type="button">지금 다시 계산</button>
     </header>
 
-    <section class="toolbar" aria-label="제공자 필터" hidden></section>
+    <div class="filter-row">
+      <section class="toolbar" aria-label="제공자 필터" hidden></section>
+      <select id="period" aria-label="집계 기간">
+        <option value="0">전체 기간</option>
+        <option value="1">오늘</option>
+        <option value="7">최근 7일</option>
+        <option value="30">최근 30일</option>
+      </select>
+    </div>
 
-    <section class="table-shell">
+    <section id="projects-view">
+      <div class="report-line">
+        <div id="project-summary" data-literal>…</div>
+        <label><input type="checkbox" id="reveal-paths"> <span>상위 경로 표시</span></label>
+      </div>
+      <p id="project-status" class="empty" role="status" data-literal hidden></p>
+      <div id="workspace" class="workspace" hidden>
+        <section class="directories pane">
+          <header class="pane-head">
+            <h2>작업 폴더</h2>
+            <button type="button" id="all-projects">전체 보기</button>
+          </header>
+          <input id="project-search" type="search" autocomplete="off" maxlength="100" spellcheck="false" aria-label="폴더 검색" placeholder="폴더 검색">
+          <div class="legend"><span class="codex">Codex</span><span class="claude">Claude</span></div>
+          <div id="project-list" class="scroll-list" data-literal></div>
+          <div id="project-pages" class="pages" data-literal hidden></div>
+        </section>
+        <section class="tasks pane">
+          <header class="pane-head">
+            <div class="task-heading">
+              <h2 id="task-heading" data-literal></h2>
+              <p id="task-scope" data-literal></p>
+            </div>
+            <button type="button" id="only-flagged" aria-pressed="false" data-literal></button>
+          </header>
+          <p class="reason" data-literal id="review-hint"></p>
+          <div id="task-list" class="scroll-list" data-literal></div>
+          <div id="task-pages" class="pages" data-literal hidden></div>
+        </section>
+      </div>
+      <details id="method">
+        <summary>집계 및 점검 기준</summary>
+        <div data-literal id="criteria"></div>
+      </details>
+    </section>
+
+    <section id="models-view" hidden>
+      <h2>모델·날짜별 토큰</h2>
+      <p id="summary" class="muted">로컬 집계를 불러오는 중</p>
+      <div class="table-shell">
       <table>
         <thead>
           <tr>
@@ -40,11 +89,13 @@
         <tbody id="rows"></tbody>
       </table>
       <p id="empty" class="empty" hidden>표시할 로컬 토큰 기록이 없습니다.</p>
+      </div>
     </section>
     <p class="fine-print">원본 프롬프트와 응답은 표시하거나 복사하지 않습니다. 비용은 구독 청구액이 아닌 공식 API 표준 정가 등가 추정입니다.</p>
   </main>
   <script src="bridge.js"></script>
   <script src="provider-view.js"></script>
+  <script src="projects.js"></script>
   <script src="details.js"></script>
 </body>
 </html>

@@ -110,6 +110,7 @@ async function main() {
       window.__TAURI__ = {
         core: { invoke: async (command, args = {}) => {
           if (command === "taskbar_usage") return window.__mock;
+          if (command === "project_usage") return window.__report(args.query);
           if (command === "set_provider_hidden") {
             const next = hidden().filter((provider) => provider !== args.provider);
             if (args.hidden) next.push(args.provider);
@@ -137,6 +138,7 @@ async function main() {
       throw new Error(`${file} preview failed to load`);
     }
 
+    await require("./projects-ui.js")({navigate, evaluate, cdp, wait, output});
     const entryScreenshots = [];
     for (const showClaude of [false, true]) {
       await navigate("compact.html", 560, 380, 1);

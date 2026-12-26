@@ -4,6 +4,7 @@ mod collector;
 mod datetime;
 mod hook;
 mod monitor;
+mod projects;
 mod storage;
 mod taskbar_widget;
 mod tray_usage;
@@ -29,6 +30,7 @@ use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindo
 use tauri_plugin_notification::NotificationExt;
 
 struct RuntimeState {
+    project_books: Mutex<Option<std::sync::Arc<projects::Books>>>,
     setup_check: Mutex<()>,
     manual_check: Mutex<()>,
     monitor: OnceLock<std::sync::mpsc::SyncSender<monitor::Request>>,
@@ -53,6 +55,7 @@ struct WindowState {
 impl Default for RuntimeState {
     fn default() -> Self {
         Self {
+            project_books: Mutex::new(None),
             setup_check: Mutex::new(()),
             manual_check: Mutex::new(()),
             monitor: OnceLock::new(),
@@ -520,6 +523,29 @@ fn notify_alerts(app: &AppHandle, report: &Value) {
 
 fn start_activity_monitor(app: AppHandle) {
     monitor::start(app);
+}
+
+#[tauri::command]
+async fn project_usage(
+    window: WebviewWindow,
+    app: AppHandle,
+    query: projects::Query,
+) -> Result<Value, String> {
+    require_window(&window, &["details"])?;
+    let books = app
+        .state::<RuntimeState>()
+        .project_books
+        .lock()
+        .map_err(|_| "프로젝트 집계를 읽지 못했습니다.")?
+        .clone();
+    let Some(books) = books else {
+        return Ok(Value::Null);
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        books.report(&query, &hidden_providers(), crate::datetime::now_ms())
+    })
+    .await
+    .map_err(|_| "프로젝트 집계를 읽지 못했습니다.")?
 }
 
 #[tauri::command]
@@ -1287,6 +1313,7 @@ pub fn run() {
             snapshot,
             taskbar_usage,
             refresh_snapshot,
+            project_usage,
             setup_snapshot,
             refresh_setup_snapshot,
             complete_onboarding,
