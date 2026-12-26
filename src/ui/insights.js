@@ -484,7 +484,9 @@ function renderDecision(analytics, snapshot, providers) {
     : warning && warning.reason === "forecast_before_reset" && warning.confidence === "low"
     ? "고갈 시점의 오차가 큽니다. 큰 작업을 나누고 사용량을 줄이세요."
     : !hasKnownForecast && !priority
-    ? "잔여량이 줄어든 뒤 다시 계산하거나 활동 기반 자동 확인을 켜세요."
+    ? snapshot.monitoring?.enabled
+      ? "잔여량이 바뀌면 소진 속도를 자동으로 계산합니다."
+      : "잔여량이 줄어든 뒤 다시 계산하거나 활동 기반 자동 확인을 켜세요."
     : warning && warning.reason === "forecast_before_reset" && reduction !== null
     ? `앞으로 사용량을 약 ${reduction}% 줄이세요.`
     : recommendation
@@ -550,25 +552,16 @@ function render(snapshot) {
   }
 }
 
-async function refresh(force = false) {
-  const button = document.getElementById("refresh");
-  button.disabled = true;
-  try {
-    const snapshot = force
-      ? await window.usageApp.refreshSnapshot()
-      : await window.usageApp.snapshot();
-    render(snapshot);
-  } catch (error) {
+const refresh = window.usageApp.watchUsage(render, {
+  button: document.getElementById("refresh"),
+  interval: 30000,
+  onError() {
     const empty = document.getElementById("empty");
-    empty.textContent = `분석 화면을 표시하지 못했습니다. ${String(error)}`;
+    empty.textContent = "사용량을 갱신하지 못했습니다.";
     empty.hidden = false;
-    document.getElementById("content").hidden = true;
-  } finally {
-    button.disabled = false;
-  }
-}
+  },
+});
 
-document.getElementById("refresh").addEventListener("click", () => refresh(true));
 window.addEventListener("storage", (event) => {
   if (event.key !== INSIGHTS_SCOPE_STORAGE_KEY) {
     return;
@@ -579,4 +572,3 @@ window.addEventListener("storage", (event) => {
   clearRequestedProvider();
   refresh();
 });
-refresh();

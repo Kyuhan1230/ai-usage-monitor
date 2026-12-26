@@ -219,6 +219,13 @@ h1 {
   font: 11px Consolas, "Cascadia Mono", monospace;
 }
 
+.state[data-state="live"] { color: var(--ok); }
+.state[data-state="failed"] { color: var(--warn); }
+.state[data-state="running"] { color: var(--provider); }
+.auto-toggle { cursor: pointer; accent-color: var(--ok); }
+.auto-toggle:has(:checked) { color: var(--ok); }
+.actions button[aria-busy="true"] { color: var(--muted); cursor: progress; }
+
 /* 인증을 확인하지 못한 카드. 값을 지우지 않고 신뢰도만 낮춰 보여준다. */
 .auth-notice {
   display: flex;

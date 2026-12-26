@@ -140,8 +140,8 @@ fn persist_state(state: &PersistedUpdateState) -> Result<(), String> {
 
 fn timestamp_ms(value: Option<&str>) -> Option<i64> {
     value
-        .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
-        .map(|value| value.timestamp_millis())
+        .and_then(crate::datetime::parse)
+        .map(crate::datetime::millis)
 }
 
 fn automatic_retry_delay_ms(failures: u8) -> i64 {
@@ -180,7 +180,7 @@ pub fn automatic_check_wait(app: &AppHandle) -> Duration {
     let delay_ms = next_automatic_check_delay_ms(
         &read_state(),
         &current_version(app),
-        chrono::Utc::now().timestamp_millis(),
+        crate::datetime::now_ms(),
     );
     Duration::from_millis(delay_ms as u64)
 }
@@ -270,23 +270,18 @@ fn sanitize_check_error(error: &str) -> String {
 fn apply_check_failure(
     persisted: &mut PersistedUpdateState,
     manual: bool,
-    now: chrono::DateTime<chrono::Utc>,
+    now: time::OffsetDateTime,
     error: &str,
 ) {
     persisted.last_check_error = Some(sanitize_check_error(error));
     if !manual {
-        persisted.last_automatic_attempt_at = Some(now.to_rfc3339());
+        persisted.last_automatic_attempt_at = Some(crate::datetime::iso(now));
         persisted.consecutive_automatic_failures =
             persisted.consecutive_automatic_failures.saturating_add(1);
     }
 }
 
-fn record_check_failure(
-    app: &AppHandle,
-    manual: bool,
-    now: chrono::DateTime<chrono::Utc>,
-    error: &str,
-) {
+fn record_check_failure(app: &AppHandle, manual: bool, now: time::OffsetDateTime, error: &str) {
     let runtime = app.state::<UpdateRuntime>();
     let _state_guard = runtime.state_io.lock().expect("update state I/O lock");
     let mut persisted = read_state();
@@ -297,13 +292,13 @@ fn record_check_failure(
 fn record_check_success(
     persisted: &mut PersistedUpdateState,
     manual: bool,
-    now: chrono::DateTime<chrono::Utc>,
+    now: time::OffsetDateTime,
     current_version: &str,
 ) {
-    persisted.last_successful_check_at = Some(now.to_rfc3339());
+    persisted.last_successful_check_at = Some(crate::datetime::iso(now));
     persisted.last_successful_check_app_version = Some(current_version.to_string());
     if !manual {
-        persisted.last_automatic_attempt_at = Some(now.to_rfc3339());
+        persisted.last_automatic_attempt_at = Some(crate::datetime::iso(now));
     }
     persisted.consecutive_automatic_failures = 0;
     persisted.last_check_error = None;
@@ -312,7 +307,7 @@ fn record_check_success(
 fn postpone_state(state: &mut PersistedUpdateState, version: &str, now_ms: i64) {
     state.last_notified_version = Some(version.to_string());
     state.snooze_until =
-        chrono::DateTime::from_timestamp_millis(now_ms + DAY_MS).map(|value| value.to_rfc3339());
+        crate::datetime::from_millis(now_ms.saturating_add(DAY_MS)).map(crate::datetime::iso);
 }
 
 fn validate_expected_version(expected: &str, actual: &str) -> Result<(), String> {
@@ -329,10 +324,21 @@ fn current_version(app: &AppHandle) -> String {
     app.package_info().version.to_string()
 }
 
+const RELEASES: &str = "https://github.com/Kyuhan1230/ai-usage-monitor/releases/download";
+fn validate_asset(version: &str, url: &str) -> Result<(), String> {
+    if semver::Version::parse(version).is_ok_and(|v| v.pre.is_empty() && v.build.is_empty())
+        && url == format!("{RELEASES}/v{version}/Codex-Claude-Usage-Setup-{version}.exe")
+    {
+        Ok(())
+    } else {
+        Err(UPDATE_VERIFICATION_FAILED.into())
+    }
+}
+
 pub async fn check_for_update(app: AppHandle, manual: bool) -> Result<UpdateCheckResult, String> {
     let current_version = current_version(&app);
-    let now = chrono::Utc::now();
-    let now_ms = now.timestamp_millis();
+    let now = time::OffsetDateTime::now_utc();
+    let now_ms = crate::datetime::millis(now);
     let runtime = app.state::<UpdateRuntime>();
     let persisted = {
         let _state_guard = runtime.state_io.lock().expect("update state I/O lock");
@@ -363,21 +369,32 @@ pub async fn check_for_update(app: AppHandle, manual: bool) -> Result<UpdateChec
         });
     };
 
-    let update = match app.updater() {
+    let update = match app
+        .updater_builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+    {
         Ok(updater) => updater.check().await.map_err(|error| error.to_string()),
         Err(error) => Err(error.to_string()),
     };
     let update = match update {
         Ok(update) => update,
         Err(error) => {
-            record_check_failure(&app, manual, chrono::Utc::now(), &error);
+            record_check_failure(&app, manual, time::OffsetDateTime::now_utc(), &error);
             return Err(error);
         }
     };
 
+    if let Some(candidate) = &update
+        && let Err(error) = validate_asset(&candidate.version, candidate.download_url.as_str())
+    {
+        record_check_failure(&app, manual, time::OffsetDateTime::now_utc(), &error);
+        return Err(error);
+    }
+
     // The network check can overlap with a user clicking "나중에". Re-read the
     // file before writing check results so that the newer user decision wins.
-    let completed_at = chrono::Utc::now();
+    let completed_at = time::OffsetDateTime::now_utc();
     let _state_guard = runtime.state_io.lock().expect("update state I/O lock");
     let mut persisted = read_state();
     record_check_success(&mut persisted, manual, completed_at, &current_version);
@@ -407,7 +424,7 @@ pub async fn check_for_update(app: AppHandle, manual: bool) -> Result<UpdateChec
         version: update.version,
         notes: update
             .body
-            .filter(|body| !body.trim().is_empty())
+            .filter(|body| !body.trim().is_empty() && body.len() <= 4096)
             .unwrap_or_else(|| DEFAULT_NOTES.to_string()),
         published_at,
     };
@@ -470,11 +487,7 @@ pub fn postpone_update(app: &AppHandle, version: &str) -> Result<UpdateViewState
     {
         let _state_guard = runtime.state_io.lock().expect("update state I/O lock");
         let mut persisted = read_state();
-        postpone_state(
-            &mut persisted,
-            version,
-            chrono::Utc::now().timestamp_millis(),
-        );
+        postpone_state(&mut persisted, version, crate::datetime::now_ms());
         persist_state(&persisted)?;
     }
     Ok(view_state(app))
@@ -493,6 +506,20 @@ pub fn postpone_pending_on_close(app: &AppHandle) {
         .map(|update| update.version.clone());
     if let Some(version) = version {
         let _ = postpone_update(app, &version);
+    }
+}
+
+const UPDATE_VERIFICATION_FAILED: &str =
+    "업데이트 파일을 검증하지 못해 설치하지 않았습니다. 현재 버전은 그대로 유지됩니다.";
+
+fn install_error_message(error: tauri_plugin_updater::Error) -> String {
+    match error {
+        tauri_plugin_updater::Error::SignedVersionMismatch { .. }
+        | tauri_plugin_updater::Error::MissingSignedVersion
+        | tauri_plugin_updater::Error::Minisign(_)
+        | tauri_plugin_updater::Error::Base64(_)
+        | tauri_plugin_updater::Error::SignatureUtf8(_) => UPDATE_VERIFICATION_FAILED.to_owned(),
+        other => other.to_string(),
     }
 }
 
@@ -516,13 +543,16 @@ pub async fn install_update(
     }
 
     let update = app
-        .updater()
+        .updater_builder()
+        .timeout(Duration::from_secs(120))
+        .build()
         .map_err(|error| error.to_string())?
         .check()
         .await
         .map_err(|error| error.to_string())?
         .ok_or_else(|| "설치 직전 다시 확인했지만 업데이트를 찾지 못했습니다.".to_string())?;
     validate_expected_version(&expected_version, &update.version)?;
+    validate_asset(&update.version, update.download_url.as_str())?;
 
     let _ = on_progress.send(UpdateProgress {
         event: "preparing".into(),
@@ -551,7 +581,7 @@ pub async fn install_update(
             },
         )
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(install_error_message)?;
 
     let _ = on_progress.send(UpdateProgress {
         event: "installed".into(),
@@ -567,10 +597,50 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn only_exact_versioned_release_assets_are_accepted() {
+        let url = &format!("{RELEASES}/v1.2.18/Codex-Claude-Usage-Setup-1.2.18.exe");
+        assert!(validate_asset("1.2.18", url).is_ok());
+        for changed in [
+            url.replace("github.com", "example.invalid"),
+            url.replace("v1.2.18", "v1.2.17"),
+            url.replace("https:", "http:"),
+            format!("{url}?other"),
+            url.replace(".exe", ".zip"),
+        ] {
+            assert!(validate_asset("1.2.18", &changed).is_err());
+        }
+    }
+
+    #[test]
+    fn production_updater_requires_a_signed_version_and_refuses_downgrades() {
+        let config: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let updater: tauri_plugin_updater::Config =
+            serde_json::from_value(config["plugins"]["updater"].clone()).unwrap();
+        assert!(updater.require_signed_version);
+        assert!(!updater.allow_downgrades);
+    }
+
+    #[test]
+    fn updater_explains_rejected_signatures_without_showing_external_values() {
+        use tauri_plugin_updater::Error;
+        let mismatch = Error::SignedVersionMismatch {
+            signed: "1.2.17".to_owned(),
+            announced: "1.2.18".to_owned(),
+        };
+        for error in [
+            mismatch,
+            Error::MissingSignedVersion,
+            Error::SignatureUtf8("untrusted input".to_owned()),
+        ] {
+            assert_eq!(install_error_message(error), UPDATE_VERIFICATION_FAILED);
+        }
+    }
+
+    #[test]
     fn automatic_checks_wait_for_the_daily_cooldown_but_manual_checks_do_not() {
-        let now_ms = chrono::DateTime::parse_from_rfc3339("2026-07-21T12:00:00Z")
-            .unwrap()
-            .timestamp_millis();
+        let now_ms =
+            crate::datetime::millis(crate::datetime::parse("2026-07-21T12:00:00Z").unwrap());
         let state = PersistedUpdateState {
             last_successful_check_at: Some("2026-07-21T11:00:00Z".into()),
             last_successful_check_app_version: Some("1.2.2".into()),
@@ -590,9 +660,8 @@ mod tests {
 
     #[test]
     fn a_new_app_version_bypasses_the_previous_success_cooldown() {
-        let now_ms = chrono::DateTime::parse_from_rfc3339("2026-07-21T12:00:00Z")
-            .unwrap()
-            .timestamp_millis();
+        let now_ms =
+            crate::datetime::millis(crate::datetime::parse("2026-07-21T12:00:00Z").unwrap());
         let state = PersistedUpdateState {
             last_successful_check_at: Some("2026-07-21T11:00:00Z".into()),
             last_successful_check_app_version: Some("1.2.2".into()),
@@ -604,9 +673,8 @@ mod tests {
 
     #[test]
     fn a_failed_first_check_on_a_new_version_respects_backoff() {
-        let now_ms = chrono::DateTime::parse_from_rfc3339("2026-07-21T12:05:00Z")
-            .unwrap()
-            .timestamp_millis();
+        let now_ms =
+            crate::datetime::millis(crate::datetime::parse("2026-07-21T12:05:00Z").unwrap());
         let state = PersistedUpdateState {
             last_successful_check_at: Some("2026-07-21T11:00:00Z".into()),
             last_successful_check_app_version: Some("1.2.2".into()),
@@ -631,9 +699,7 @@ mod tests {
 
     #[test]
     fn manual_failures_do_not_change_automatic_backoff() {
-        let attempted_at = chrono::DateTime::parse_from_rfc3339("2026-07-21T12:00:00Z")
-            .unwrap()
-            .with_timezone(&chrono::Utc);
+        let attempted_at = crate::datetime::parse("2026-07-21T12:00:00Z").unwrap();
         let mut state = PersistedUpdateState {
             last_automatic_attempt_at: Some("2026-07-21T11:00:00Z".into()),
             consecutive_automatic_failures: 2,
@@ -652,9 +718,7 @@ mod tests {
 
     #[test]
     fn successful_checks_preserve_a_concurrent_postpone_decision() {
-        let completed_at = chrono::DateTime::parse_from_rfc3339("2026-07-21T12:00:00Z")
-            .unwrap()
-            .with_timezone(&chrono::Utc);
+        let completed_at = crate::datetime::parse("2026-07-21T12:00:00Z").unwrap();
         let mut state = PersistedUpdateState {
             last_notified_version: Some("1.2.3".into()),
             snooze_until: Some("2026-07-22T12:00:00Z".into()),
@@ -669,9 +733,7 @@ mod tests {
 
     #[test]
     fn a_successful_check_clears_the_error_and_automatic_backoff() {
-        let completed_at = chrono::DateTime::parse_from_rfc3339("2026-07-21T12:00:00Z")
-            .unwrap()
-            .with_timezone(&chrono::Utc);
+        let completed_at = crate::datetime::parse("2026-07-21T12:00:00Z").unwrap();
         let mut state = PersistedUpdateState {
             consecutive_automatic_failures: 3,
             last_check_error: Some("network failed".into()),

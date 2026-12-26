@@ -1,14 +1,17 @@
-use chrono::{FixedOffset, Utc};
 use serde_json::Value;
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub fn home_dir() -> PathBuf {
     std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
+        .filter(|path| path.is_absolute())
+        .or_else(std::env::home_dir)
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| std::process::exit(1))
 }
 
 pub fn data_dir() -> PathBuf {
@@ -23,31 +26,82 @@ pub fn data_dir() -> PathBuf {
 }
 
 pub fn now_kst_iso() -> String {
-    let offset = FixedOffset::east_opt(9 * 60 * 60).expect("valid KST offset");
-    Utc::now()
-        .with_timezone(&offset)
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, false)
+    crate::datetime::iso(time::OffsetDateTime::now_utc().to_offset(crate::datetime::KST))
+}
+
+pub fn read_bounded(path: &Path, maximum: u64) -> Option<Vec<u8>> {
+    let metadata = fs::symlink_metadata(path).ok()?;
+    if !metadata.is_file() || metadata.len() > maximum {
+        return None;
+    }
+    let mut data = Vec::new();
+    fs::File::open(path)
+        .ok()?
+        .take(maximum + 1)
+        .read_to_end(&mut data)
+        .ok()?;
+    (data.len() as u64 <= maximum).then_some(data)
 }
 
 pub fn read_json(path: &Path) -> Option<Value> {
-    let body = fs::read_to_string(path).ok()?;
+    let data = read_bounded(path, 8 * 1024 * 1024)?;
+    let body = std::str::from_utf8(&data).ok()?;
     serde_json::from_str(body.trim_start_matches('\u{feff}')).ok()
 }
 
 pub fn write_json(path: &Path, value: &Value) -> Result<(), String> {
+    let mut body = serde_json::to_vec_pretty(value).map_err(|error| error.to_string())?;
+    body.push(b'\n');
+    replace_file(path, &body)
+}
+
+// 각 창과 statusLine이 동시에 저장해도 읽는 쪽에는 완성된 파일만 보인다.
+pub fn replace_file(path: &Path, body: &[u8]) -> Result<(), String> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
-    let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
-    let body = format!(
-        "{}\n",
-        serde_json::to_string_pretty(value).map_err(|error| error.to_string())?
-    );
-    fs::write(&temporary, body).map_err(|error| error.to_string())?;
-    if path.exists() {
-        fs::remove_file(path).map_err(|error| error.to_string())?;
+    let temporary = path.with_extension(format!(
+        "{}.{}.tmp",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&temporary)
+        .map_err(|error| error.to_string())?;
+    let result = file.write_all(body);
+    drop(file);
+    if let Err(error) = result.and_then(|_| fs::rename(&temporary, path)) {
+        let _ = fs::remove_file(&temporary);
+        return Err(error.to_string());
     }
-    fs::rename(&temporary, path).map_err(|error| error.to_string())
+    Ok(())
+}
+
+// Serialize the independent Claude statusLine process with foreground CLI completions.
+// The OS releases the lock on process exit. A stuck writer never blocks UI reads.
+pub fn lock_status(path: &Path) -> Result<fs::File, String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path.with_extension("lock"))
+        .map_err(|e| e.to_string())?;
+    for _ in 0..50 {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(fs::TryLockError::WouldBlock) => {
+                std::thread::sleep(std::time::Duration::from_millis(10))
+            }
+            Err(fs::TryLockError::Error(e)) => return Err(e.to_string()),
+        }
+    }
+    Err("사용량 기록이 사용 중입니다.".into())
 }
 
 pub fn append_history(history_dir: &Path, status: &Value) -> Result<(), String> {
@@ -55,22 +109,21 @@ pub fn append_history(history_dir: &Path, status: &Value) -> Result<(), String> 
     let date = status
         .get("captured_at")
         .and_then(Value::as_str)
-        .unwrap_or("unknown")
-        .chars()
-        .take(10)
-        .collect::<String>();
+        .and_then(crate::datetime::parse)
+        .map(|time| time.date().to_string())
+        .ok_or("기록 일자가 올바르지 않습니다.")?;
     let path = history_dir.join(format!("{date}.jsonl"));
+    if fs::symlink_metadata(&path).is_ok_and(|m| !m.is_file()) {
+        return Err("기록 파일을 확인해 주세요.".into());
+    }
     let mut file = OpenOptions::new()
         .create(true)
         .append(true)
         .open(path)
         .map_err(|error| error.to_string())?;
-    writeln!(
-        file,
-        "{}",
-        serde_json::to_string(status).map_err(|error| error.to_string())?
-    )
-    .map_err(|error| error.to_string())
+    let mut record = serde_json::to_vec(status).map_err(|error| error.to_string())?;
+    record.push(b'\n');
+    file.write_all(&record).map_err(|error| error.to_string())
 }
 
 fn limit_signature(status: Option<&Value>) -> String {
@@ -106,14 +159,14 @@ pub fn append_history_if_changed(
         let previous_time = previous
             .get("captured_at")
             .and_then(Value::as_str)
-            .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok());
+            .and_then(crate::datetime::parse);
         let current_time = status
             .get("captured_at")
             .and_then(Value::as_str)
-            .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok());
+            .and_then(crate::datetime::parse);
         let silent_too_long = previous_time
             .zip(current_time)
-            .is_some_and(|(before, after)| (after - before).num_minutes() >= 30);
+            .is_some_and(|(before, after)| (after - before).whole_minutes() >= 30);
         if !changed && !silent_too_long {
             return Ok(false);
         }
@@ -126,6 +179,7 @@ pub fn read_history(history_dir: &Path, maximum_files: usize) -> Vec<Value> {
     let mut names = match fs::read_dir(history_dir) {
         Ok(entries) => entries
             .filter_map(Result::ok)
+            .filter(|entry| entry.file_type().is_ok_and(|t| t.is_file()))
             .map(|entry| entry.path())
             .filter(|path| {
                 path.extension()
@@ -143,14 +197,17 @@ pub fn read_history(history_dir: &Path, maximum_files: usize) -> Vec<Value> {
 }
 
 pub fn read_json_lines(path: &Path) -> Vec<Value> {
-    let file = match fs::File::open(path) {
-        Ok(file) => file,
-        Err(_) => return Vec::new(),
+    let Some(bytes) = read_bounded(path, 4 * 1024 * 1024) else {
+        return Vec::new();
     };
-    BufReader::new(file)
-        .lines()
-        .map_while(Result::ok)
-        .filter_map(|line| serde_json::from_str::<Value>(&line).ok())
+    bytes
+        .rsplit(|b| *b == b'\n')
+        .filter(|line| !line.is_empty() && line.len() <= 16 * 1024)
+        .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
+        .take(2048)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
         .collect()
 }
 

@@ -13,9 +13,12 @@ function renderValue(label, percent, stale) {
   label.classList.toggle("critical", !stale && percent != null && percent <= 5);
 }
 
+let requestId = 0;
 async function refresh() {
+  const id = ++requestId;
   try {
     const usage = await window.__TAURI__.core.invoke("taskbar_usage");
+    if (id !== requestId) return;
     const visible = usage.providers.filter((item) => entries[item.provider]);
     for (const [provider, entry] of Object.entries(entries)) {
       const item = visible.find((candidate) => candidate.provider === provider);
@@ -30,11 +33,13 @@ async function refresh() {
     document.body.classList.toggle("dual", visible.length === 2);
     document.body.classList.toggle("dark", !usage.light);
   } catch (_) {
+    if (id !== requestId) return;
     for (const entry of Object.values(entries)) {
       if (!entry.root.hidden) renderValue(entry.value, null, false);
     }
   }
 }
 refresh();
+window.__TAURI__.event.listen("usage-changed", refresh).catch(() => {});
 window.__TAURI__.event.listen("usage-preferences-changed", refresh).catch(() => {});
 setInterval(refresh, 30000);

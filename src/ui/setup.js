@@ -130,15 +130,11 @@ async function loadUpdateState() {
 }
 
 function providerStatus(provider, commandState, auth, connected, ageMs) {
-  const name = provider === "codex" ? "Codex CLI" : "Claude Code";
-  if (commandState === "desktop_bundle_only") {
-    return {
-      kind: "warning",
-      text: "Codex 데스크톱 앱만 있습니다. 사용량 확인에는 독립 실행 Codex CLI가 필요합니다.",
-    };
+  if (commandState === "needs_reapproval") {
+    return { kind: "warning", text: "실행 파일이 바뀌었거나 사라졌습니다. 경로를 다시 확인해 주세요." };
   }
   if (commandState !== "ready") {
-    return { kind: "warning", text: `${name}가 설치되어 있지 않습니다.` };
+    return { kind: "warning", text: "사용량 조회와 로그인에 쓸 실행 파일을 확인해 주세요." };
   }
   const authState = auth && auth.state ? auth.state : "error";
   if (authState === "authenticated") {
@@ -165,8 +161,8 @@ const indeterminateSeen = { codex: 0, claude: 0 };
 function configureProviderButton(button, provider, commandReady, authState) {
   button.dataset.provider = provider;
   if (!commandReady) {
-    button.dataset.action = "install";
-    button.textContent = provider === "codex" ? "Codex 설치" : "Claude 설치";
+    button.dataset.action = "approve";
+    button.textContent = "파일 확인";
     button.disabled = false;
     return;
   }
@@ -207,16 +203,17 @@ async function runProviderAction(button) {
   button.disabled = true;
   actionMessage.dataset.kind = "progress";
   try {
-    if (action === "install") {
-      const name = provider === "codex" ? "OpenAI Codex CLI" : "Anthropic Claude Code";
-      const approved = window.confirm(`${name} 공식 설치 프로그램을 실행할까요?\n\n인터넷에서 CLI를 내려받으며, 설치 진행 상황은 새 PowerShell 창에 표시됩니다.`);
-      if (!approved) {
-        actionMessage.textContent = "CLI 설치를 취소했습니다.";
+    if (action === "approve") {
+      const field = document.getElementById(provider + "-path");
+      if (!field.value.trim()) {
+        field.focus();
+        actionMessage.textContent = "실행 파일의 전체 경로를 입력해 주세요.";
         actionMessage.dataset.kind = "warning";
         return;
       }
-      await window.usageApp.installProvider(provider);
-      actionMessage.textContent = `${name} 설치 창을 열었습니다. 설치가 끝나면 '상태 다시 확인'을 누르세요.`;
+      await window.usageApp.approveTrustedCli(provider, field.value.trim());
+      await refresh(false);
+      return;
     } else {
       if (provider === "codex") {
         await window.usageApp.openCodexLogin();
@@ -230,13 +227,19 @@ async function runProviderAction(button) {
     actionMessage.dataset.kind = "error";
     actionMessage.textContent = `실행 실패: ${String(error)}`;
   } finally {
-    button.disabled = false;
+    button.disabled = button.dataset.action === "complete";
   }
 }
 
-function render(snapshot) {
-  latestSnapshot = snapshot;
-  latestView = deriveSetupView(snapshot, windowIntent);
+function renderMonitoring(monitoring) {
+  const enabled = Boolean(monitoring?.enabled);
+  monitoringDetail.textContent = enabled
+    ? "로컬 변경을 바로 반영합니다. Codex는 3분마다, Claude는 필요할 때 최소 5분 간격으로 확인합니다."
+    : "자동 조회가 꺼져 있습니다. 요약 창에서도 켤 수 있습니다.";
+  activityMonitoring.checked = enabled;
+}
+
+function renderStatus(snapshot) {
   const setup = snapshot.setup || {};
   const codex = snapshot.codex || {};
   const claude = snapshot.claude || {};
@@ -249,6 +252,19 @@ function render(snapshot) {
 
   setStatus(codexDetail, codexStatus.text, codexStatus.kind);
   setStatus(claudeDetail, claudeStatus.text, claudeStatus.kind);
+  return { codexState, claudeState, codexAuth, claudeAuth };
+}
+
+function render(snapshot) {
+  latestSnapshot = snapshot;
+  latestView = deriveSetupView(snapshot, windowIntent);
+  const setup = snapshot.setup || {};
+  const { codexState, claudeState, codexAuth, claudeAuth } = renderStatus(snapshot);
+  for (const provider of ["codex", "claude"]) {
+    const field = document.getElementById(provider + "-path");
+    if (!field.value) field.value = setup[provider + "Path"] || "";
+    document.getElementById(provider + "-trust").hidden = Boolean(setup[provider + "Command"]);
+  }
   configureProviderButton(codexButton, "codex", codexState === "ready", codexAuth.state);
   configureProviderButton(claudeButton, "claude", claudeState === "ready", claudeAuth.state);
 
@@ -257,10 +273,7 @@ function render(snapshot) {
     ? "켜짐: 앱만 시작하며 사용량 CLI는 상주시켜 두지 않습니다."
     : "꺼짐: 사용자가 직접 실행할 때만 앱이 시작됩니다.";
   launchAtLogin.checked = Boolean(snapshot.launchAtLogin);
-  monitoringDetail.textContent = snapshot.monitoring && snapshot.monitoring.enabled
-    ? "켜짐: Codex는 사용 여부와 관계없이 3분마다, Claude는 활동이 있을 때 최소 5분 간격으로 확인합니다."
-    : "꺼짐: 새로고침 버튼을 눌렀을 때만 사용량을 확인합니다.";
-  activityMonitoring.checked = Boolean(snapshot.monitoring && snapshot.monitoring.enabled);
+  renderMonitoring(snapshot.monitoring);
 
   setupHeadline.textContent = latestView.headline;
   setupSummary.textContent = latestView.summary;
@@ -312,8 +325,8 @@ async function toggleProviderVisibility(provider, button) {
   button.disabled = true;
   actionMessage.dataset.kind = "progress";
   try {
-    await window.usageApp.setProviderHidden(provider, hidden);
-    await refresh(false);
+    latestSnapshot.hiddenProviders = await window.usageApp.setProviderHidden(provider, hidden);
+    renderVisibility(latestSnapshot);
     actionMessage.dataset.kind = "ok";
     const name = provider === "codex" ? "Codex" : "Claude Code";
     actionMessage.textContent = hidden
@@ -376,15 +389,14 @@ function chooseCodex() {
 async function ensureClaudeUsageHook(snapshot) {
   const setup = snapshot.setup || {};
   const authenticated = setup.claudeAuth && setup.claudeAuth.state === "authenticated";
-  if (hookEnsureAttempted || !authenticated || (snapshot.claude && snapshot.claude.hookInstalled)) {
+  if (hookEnsureAttempted || !authenticated || snapshot.hiddenProviders?.includes("claude") || (snapshot.claude && snapshot.claude.hookInstalled)) {
     return snapshot;
   }
   hookEnsureAttempted = true;
   try {
     const result = await window.usageApp.ensureClaudeHook();
-    return result && result.status !== "replacement_required"
-      ? await window.usageApp.setupSnapshot()
-      : snapshot;
+    if (result && result.status !== "replacement_required") snapshot.claude.hookInstalled = true;
+    return snapshot;
   } catch (_error) {
     return snapshot;
   }
@@ -403,6 +415,7 @@ async function refresh(collectUsage = false) {
       : await window.usageApp.setupSnapshot();
     snapshot = await ensureClaudeUsageHook(snapshot);
     render(snapshot);
+    activityMonitoring.disabled = false;
     actionMessage.dataset.kind = "ok";
     actionMessage.textContent = collectUsage ? "사용량 확인을 마쳤습니다." : "설치 및 로그인 상태를 확인했습니다.";
   } catch (error) {
@@ -450,6 +463,16 @@ async function checkForUpdate() {
   }
 }
 
+for (const provider of ["codex", "claude"]) {
+  document.getElementById(provider + "-official-guide").addEventListener("click", async () => {
+    try {
+      await window.usageApp.openOfficialGuide(provider);
+    } catch {
+      actionMessage.textContent = "공식 설치 안내를 열지 못했습니다.";
+      actionMessage.dataset.kind = "error";
+    }
+  });
+}
 codexButton.addEventListener("click", () => runProviderAction(codexButton));
 claudeButton.addEventListener("click", () => runProviderAction(claudeButton));
 claudeAddButton.addEventListener("click", chooseClaudeAdd);
@@ -472,26 +495,33 @@ taskbarProviderSelect.addEventListener("change", async () => {
     taskbarProviderSelect.disabled = false;
   }
 });
-window.usageApp.onPreferencesChanged(async () => {
+window.usageApp.watchUsage((snapshot) => {
   if (!latestSnapshot) return;
-  const snapshot = await window.usageApp.snapshot();
-  latestSnapshot.hiddenProviders = snapshot.hiddenProviders;
-  latestSnapshot.taskbarProvider = snapshot.taskbarProvider;
+  // Cache-only updates must not launch another pair of login probes.
+  if (taskbarProviderSelect.disabled) snapshot.taskbarProvider = taskbarProviderSelect.value;
+  if (activityMonitoring.disabled) snapshot.monitoring = latestSnapshot.monitoring;
+  latestSnapshot = { ...snapshot, setup: latestSnapshot.setup };
+  renderStatus(latestSnapshot);
+  if (!activityMonitoring.disabled) renderMonitoring(snapshot.monitoring);
   renderVisibility(latestSnapshot);
   if (!taskbarProviderSelect.disabled) {
     taskbarProviderSelect.value = snapshot.taskbarProvider === "claude" ? "claude" : "codex";
   }
-}).catch(() => {});
+}, { initial: false });
 document.getElementById("open-details").addEventListener("click", () => window.usageApp.openDetails());
 launchAtLogin.addEventListener("change", async () => {
-  await window.usageApp.setLaunchAtLogin(launchAtLogin.checked);
-  await refresh(false);
+  launchAtLogin.checked = await window.usageApp.setLaunchAtLogin(launchAtLogin.checked);
+  if (latestSnapshot) render({ ...latestSnapshot, launchAtLogin: launchAtLogin.checked });
 });
 activityMonitoring.addEventListener("change", async () => {
   activityMonitoring.disabled = true;
   try {
-    await window.usageApp.setActivityMonitoring(activityMonitoring.checked);
-    await refresh(false);
+    latestSnapshot.monitoring = await window.usageApp.setActivityMonitoring(activityMonitoring.checked);
+    renderMonitoring(latestSnapshot.monitoring);
+  } catch (_error) {
+    renderMonitoring(latestSnapshot?.monitoring);
+    actionMessage.dataset.kind = "error";
+    actionMessage.textContent = "자동 갱신 설정을 저장하지 못했습니다.";
   } finally {
     activityMonitoring.disabled = false;
   }

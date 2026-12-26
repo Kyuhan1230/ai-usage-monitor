@@ -47,14 +47,10 @@ pub fn select_usage(codex: Option<&Value>, claude: Option<&Value>, hidden: &[Str
             .get("captured_at")
             .and_then(Value::as_str)
             .unwrap_or("unknown");
-        let stale = chrono::DateTime::parse_from_rfc3339(captured)
-            .ok()
-            .is_none_or(|time| {
-                chrono::Utc::now()
-                    .signed_duration_since(time)
-                    .num_milliseconds()
-                    > crate::analytics::STATUS_FRESHNESS_MS
-            });
+        let stale = crate::datetime::parse(captured).is_none_or(|time| {
+            crate::datetime::now_ms() - crate::datetime::millis(time)
+                > crate::analytics::STATUS_FRESHNESS_MS
+        });
         if let Some(limits) = status.get("limits").and_then(Value::as_array) {
             for limit in limits {
                 let Some(value) = limit

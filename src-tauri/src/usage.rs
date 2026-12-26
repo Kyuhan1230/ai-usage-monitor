@@ -1,11 +1,11 @@
-use crate::storage::{home_dir, read_json_lines, write_json};
-use chrono::FixedOffset;
+use crate::storage::{home_dir, replace_file};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fs;
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -22,12 +22,47 @@ pub struct UsageRow {
     pub events: u64,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Provider {
+    Codex,
+    Claude,
+}
+
+impl Provider {
+    pub const ALL: [Self; 2] = [Self::Codex, Self::Claude];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Codex => "codex",
+            Self::Claude => "claude",
+        }
+    }
+
+    pub fn root(self) -> PathBuf {
+        home_dir().join(match self {
+            Self::Codex => ".codex/sessions",
+            Self::Claude => ".claude/projects",
+        })
+    }
+
+    pub fn status_file(self) -> &'static str {
+        match self {
+            Self::Codex => "status.json",
+            Self::Claude => "claude-status.json",
+        }
+    }
+}
+
+#[derive(Deserialize, Serialize)]
 struct CacheEntry {
     provider: String,
     modified_ms: u64,
     size: u64,
     rows: Vec<UsageRow>,
+    #[serde(skip)]
+    generation: u64,
+    #[serde(skip)]
+    cursor: Option<Cursor>,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -36,46 +71,84 @@ struct UsageCache {
     files: HashMap<String, CacheEntry>,
 }
 
+#[derive(Default)]
+pub struct UsageIndex {
+    cache: UsageCache,
+    generation: u64,
+    dirty: bool,
+    rows: [Vec<UsageRow>; 2],
+    loaded: [bool; 2],
+    latest: [Option<PathBuf>; 2],
+}
+
+#[derive(Default)]
+pub struct Scan {
+    pub changed: bool,
+    pub activity: bool,
+    pub limits: Option<Value>,
+}
+
+// Only the parser's aggregate state survives an append. No session text is cached.
+struct Cursor {
+    model: String,
+    has_events: bool,
+    created: Option<SystemTime>,
+    boundary: [u8; 32],
+}
+
+fn modified_ms(meta: &fs::Metadata) -> u64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |t| t.as_millis() as u64)
+}
+
 fn safe_integer(value: Option<&Value>) -> u64 {
     value.and_then(Value::as_u64).unwrap_or(0)
 }
 
 fn kst_date(value: Option<&str>, fallback: &str) -> String {
-    let Some(value) = value else {
-        return fallback.to_string();
-    };
-    let Ok(timestamp) = chrono::DateTime::parse_from_rfc3339(value) else {
-        return fallback.to_string();
-    };
-    let offset = FixedOffset::east_opt(9 * 60 * 60).expect("valid KST offset");
-    timestamp
-        .with_timezone(&offset)
-        .format("%Y-%m-%d")
-        .to_string()
+    value
+        .and_then(crate::datetime::parse)
+        .and_then(|t| t.checked_to_offset(crate::datetime::KST))
+        .map_or_else(|| fallback.to_string(), |t| t.date().to_string())
 }
 
-fn list_jsonl_files(root: &Path) -> Vec<PathBuf> {
-    let mut files = Vec::new();
-    let mut pending = vec![root.to_path_buf()];
-    while let Some(directory) = pending.pop() {
-        let Ok(entries) = fs::read_dir(directory) else {
+fn is_link(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    metadata.is_symlink()
+}
+
+// Bound memory even for an incomplete JSONL record or an embedded file attachment.
+fn visit_records(file: fs::File, size: u64, mut visit: impl FnMut(Value)) -> std::io::Result<bool> {
+    const MAX_RECORD: u64 = 4 * 1024 * 1024;
+    let mut input = BufReader::new(file.take(size));
+    let mut line = Vec::new();
+    let mut complete = true;
+    loop {
+        line.clear();
+        let len = input
+            .by_ref()
+            .take(MAX_RECORD)
+            .read_until(b'\n', &mut line)?;
+        if len == 0 {
+            return Ok(complete);
+        }
+        complete = line.ends_with(b"\n");
+        if !complete && len as u64 == MAX_RECORD {
+            complete = input.skip_until(b'\n')? > 0;
             continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Ok(file_type) = entry.file_type() else {
-                continue;
-            };
-            if file_type.is_dir() {
-                pending.push(path);
-            } else if file_type.is_file() && path.extension().is_some_and(|value| value == "jsonl")
-            {
-                files.push(path);
-            }
+        }
+        if let Ok(record) = serde_json::from_slice(&line) {
+            visit(record);
         }
     }
-    files.sort();
-    files
 }
 
 fn codex_date(record: &Value, file_path: &Path) -> String {
@@ -90,6 +163,9 @@ fn codex_date(record: &Value, file_path: &Path) -> String {
         .and_then(|value| value.to_str())
         .and_then(|name| name.strip_prefix("rollout-"))
         .and_then(|name| name.get(..10))
+        .filter(|s| {
+            time::Date::parse(s, time::macros::format_description!("[year]-[month]-[day]")).is_ok()
+        })
         .unwrap_or("unknown");
     kst_date(timestamp, fallback)
 }
@@ -125,32 +201,94 @@ fn codex_row(date: String, model: String, usage: &Value) -> UsageRow {
     }
 }
 
-pub fn parse_codex_file(file_path: &Path) -> Vec<UsageRow> {
-    let records = read_json_lines(file_path);
+// Check the previous end of the file before resuming an append. A truncation
+// followed by rapid regrowth can preserve creation time and increase size.
+fn boundary(file: &mut fs::File, end: u64) -> std::io::Result<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    let mut bytes = [0_u8; 1024];
+    let length = end.min(bytes.len() as u64) as usize;
+    file.seek(SeekFrom::Start(end - length as u64))?;
+    file.read_exact(&mut bytes[..length])?;
+    Ok(Sha256::digest(&bytes[..length]).into())
+}
+
+fn model_id(model: &str) -> &str {
+    if !model.is_empty()
+        && model.len() <= 128
+        && model
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.:/@[]".contains(&b))
+    {
+        model
+    } else {
+        "unknown"
+    }
+}
+
+fn parse_codex(
+    mut file: fs::File,
+    file_path: &Path,
+    metadata: &fs::Metadata,
+    previous: Option<&CacheEntry>,
+    scan: &mut Scan,
+) -> std::io::Result<(Vec<UsageRow>, Option<Cursor>)> {
+    let created = metadata.created().ok();
+    let end_hash = boundary(&mut file, metadata.len())?;
     let mut rows = Vec::new();
     let mut model = "unknown".to_string();
     let mut last_total = None;
-    for record in &records {
-        if let Some(next_model) = codex_model(record) {
-            model = next_model.to_string();
+    let mut offset = 0;
+    if let Some(entry) = previous
+        && entry.size < metadata.len()
+        && let Some(cursor) = &entry.cursor
+        && cursor.created == created
+        && cursor.boundary == boundary(&mut file, entry.size)?
+    {
+        offset = entry.size;
+        model.clone_from(&cursor.model);
+        if cursor.has_events {
+            rows.clone_from(&entry.rows);
+        } else {
+            last_total = entry.rows.first().cloned();
         }
-        if let Some(total) = codex_usage(record, "total_token_usage") {
-            last_total = Some((codex_date(record, file_path), model.clone(), total.clone()));
+    }
+    file.seek(SeekFrom::Start(offset))?;
+    let complete = visit_records(file, metadata.len() - offset, |record| {
+        if let Some(next_model) = codex_model(&record) {
+            model = model_id(next_model).to_string();
         }
-        if let Some(usage) = codex_usage(record, "last_token_usage") {
+        if let Some(usage) = codex_usage(&record, "last_token_usage") {
             rows.push(codex_row(
-                codex_date(record, file_path),
+                codex_date(&record, file_path),
                 model.clone(),
                 usage,
             ));
+        } else if rows.is_empty()
+            && let Some(total) = codex_usage(&record, "total_token_usage")
+        {
+            last_total = Some(codex_row(
+                codex_date(&record, file_path),
+                model.clone(),
+                total,
+            ));
         }
+        if let Some(status) = crate::collector::session_limits(&record)
+            && crate::collector::is_newer(&status, scan.limits.as_ref())
+        {
+            scan.limits = Some(status);
+        }
+    })?;
+    let has_events = !rows.is_empty();
+    if !has_events {
+        rows.extend(last_total);
     }
-    if rows.is_empty()
-        && let Some((date, model, usage)) = last_total
-    {
-        rows.push(codex_row(date, model, &usage));
-    }
-    rows
+    let cursor = complete.then_some(Cursor {
+        model,
+        has_events,
+        created,
+        boundary: end_hash,
+    });
+    Ok((merge_rows(rows), cursor))
 }
 
 fn claude_row(date: String, model: String, usage: &Value) -> UsageRow {
@@ -167,27 +305,30 @@ fn claude_row(date: String, model: String, usage: &Value) -> UsageRow {
         cache_creation_input_tokens: cache_write,
         output_tokens: output,
         reasoning_output_tokens: 0,
-        total_tokens: input + cached + cache_write + output,
+        total_tokens: input
+            .saturating_add(cached)
+            .saturating_add(cache_write)
+            .saturating_add(output),
         events: 1,
     }
 }
 
-pub fn parse_claude_file(file_path: &Path) -> Vec<UsageRow> {
+fn parse_claude(file: fs::File, size: u64) -> std::io::Result<Vec<UsageRow>> {
     let mut rows = HashMap::<String, UsageRow>::new();
     let mut model = "unknown".to_string();
     let mut missing_id = 0_u64;
-    for record in read_json_lines(file_path) {
+    visit_records(file, size, |record| {
         if record.get("type").and_then(Value::as_str) != Some("assistant") {
-            continue;
+            return;
         }
         let Some(message) = record.get("message") else {
-            continue;
+            return;
         };
         if let Some(next_model) = message.get("model").and_then(Value::as_str) {
-            model = next_model.to_string();
+            model = model_id(next_model).to_string();
         }
         let Some(usage) = message.get("usage").filter(|value| value.is_object()) else {
-            continue;
+            return;
         };
         let identifier = message
             .get("id")
@@ -205,8 +346,8 @@ pub fn parse_claude_file(file_path: &Path) -> Vec<UsageRow> {
                 usage,
             ),
         );
-    }
-    rows.into_values().collect()
+    })?;
+    Ok(merge_rows(rows.into_values().collect()))
 }
 
 fn merge_rows(rows: Vec<UsageRow>) -> Vec<UsageRow> {
@@ -219,13 +360,19 @@ fn merge_rows(rows: Vec<UsageRow>) -> Vec<UsageRow> {
             model: row.model.clone(),
             ..UsageRow::default()
         });
-        target.input_tokens += row.input_tokens;
-        target.cached_input_tokens += row.cached_input_tokens;
-        target.cache_creation_input_tokens += row.cache_creation_input_tokens;
-        target.output_tokens += row.output_tokens;
-        target.reasoning_output_tokens += row.reasoning_output_tokens;
-        target.total_tokens += row.total_tokens;
-        target.events += row.events;
+        target.input_tokens = target.input_tokens.saturating_add(row.input_tokens);
+        target.cached_input_tokens = target
+            .cached_input_tokens
+            .saturating_add(row.cached_input_tokens);
+        target.cache_creation_input_tokens = target
+            .cache_creation_input_tokens
+            .saturating_add(row.cache_creation_input_tokens);
+        target.output_tokens = target.output_tokens.saturating_add(row.output_tokens);
+        target.reasoning_output_tokens = target
+            .reasoning_output_tokens
+            .saturating_add(row.reasoning_output_tokens);
+        target.total_tokens = target.total_tokens.saturating_add(row.total_tokens);
+        target.events = target.events.saturating_add(row.events);
     }
     let mut rows = merged.into_values().collect::<Vec<_>>();
     rows.sort_by(|left, right| {
@@ -238,110 +385,234 @@ fn merge_rows(rows: Vec<UsageRow>) -> Vec<UsageRow> {
     rows
 }
 
-fn signature(path: &Path) -> Option<(u64, u64)> {
-    let metadata = fs::metadata(path).ok()?;
-    let modified = metadata
-        .modified()
-        .ok()?
-        .duration_since(UNIX_EPOCH)
-        .ok()?
-        .as_millis() as u64;
-    Some((modified, metadata.len()))
-}
+impl UsageIndex {
+    pub fn load(path: &Path) -> Self {
+        let cache = crate::storage::read_bounded(path, 64 * 1024 * 1024)
+            .and_then(|bytes| serde_json::from_slice::<UsageCache>(&bytes).ok())
+            .filter(|cache| cache.schema_version == 1)
+            .unwrap_or_default();
+        Self {
+            cache,
+            ..Self::default()
+        }
+    }
 
-fn latest_modified_ms(roots: &[&Path]) -> Option<u64> {
-    roots
-        .iter()
-        .flat_map(|root| list_jsonl_files(root))
-        .filter_map(|path| signature(&path).map(|value| value.0))
-        .max()
-}
+    pub fn save(&mut self, path: &Path) {
+        if self.dirty {
+            self.cache.schema_version = 1;
+            if let Ok(bytes) = serde_json::to_vec(&self.cache)
+                && replace_file(path, &bytes).is_ok()
+            {
+                self.dirty = false;
+            }
+        }
+    }
 
-pub fn latest_claude_session_activity_ms() -> Option<u64> {
-    latest_modified_ms(&[&home_dir().join(".claude").join("projects")])
-}
+    pub fn rows(&self, provider: Provider) -> &[UsageRow] {
+        &self.rows[provider as usize]
+    }
 
-fn scan_provider(
-    provider: &str,
-    root: &Path,
-    previous: &HashMap<String, CacheEntry>,
-    next: &mut HashMap<String, CacheEntry>,
-) -> Vec<UsageRow> {
-    let mut rows = Vec::new();
-    for path in list_jsonl_files(root) {
-        let Some((modified_ms, size)) = signature(&path) else {
-            continue;
+    // NTFS can defer directory notifications and directory-entry lengths while
+    // a session writer has the file open. Probe just the latest known writer.
+    pub fn latest_changed(&self, provider: Provider) -> bool {
+        let Some(path) = self.latest[provider as usize].as_ref() else {
+            return false;
         };
-        let key = path.display().to_string();
-        let parsed = previous
-            .get(&key)
-            .filter(|entry| {
-                entry.provider == provider && entry.modified_ms == modified_ms && entry.size == size
-            })
-            .map(|entry| entry.rows.clone())
-            .unwrap_or_else(|| {
-                if provider == "codex" {
-                    parse_codex_file(&path)
-                } else {
-                    parse_claude_file(&path)
+        let Some(entry) = self.cache.files.get(path.to_string_lossy().as_ref()) else {
+            return false;
+        };
+        match fs::symlink_metadata(path) {
+            Ok(meta) => {
+                !is_link(&meta)
+                    && (meta.len() != entry.size || modified_ms(&meta) != entry.modified_ms)
+            }
+            Err(err) => err.kind() == std::io::ErrorKind::NotFound,
+        }
+    }
+
+    pub fn scan(&mut self, provider: Provider, root: &Path) -> Scan {
+        let mut scan = Scan::default();
+        let name = provider.name();
+        let idx = provider as usize;
+        self.generation += 1;
+        let mut pending = vec![root.to_path_buf()];
+        let mut complete = true;
+        let recent = SystemTime::now() - Duration::from_secs(3600);
+        let mut newest = None;
+        while let Some(directory) = pending.pop() {
+            if fs::symlink_metadata(&directory).is_ok_and(|m| is_link(&m)) {
+                continue;
+            }
+            let Ok(entries) = fs::read_dir(directory) else {
+                complete = false;
+                continue;
+            };
+            for item in entries {
+                let Ok(entry) = item else {
+                    complete = false;
+                    continue;
+                };
+                // On Windows, DirEntry already has the directory enumeration metadata.
+                let Ok(meta) = entry.metadata() else {
+                    complete = false;
+                    continue;
+                };
+                if is_link(&meta) {
+                    continue;
                 }
-            });
-        rows.extend(parsed.clone());
-        next.insert(
-            key,
-            CacheEntry {
-                provider: provider.to_string(),
-                modified_ms,
-                size,
-                rows: parsed,
-            },
-        );
+                let path = entry.path();
+                if meta.is_dir() {
+                    pending.push(path);
+                    continue;
+                }
+                if !meta.is_file() || path.extension().is_none_or(|v| v != "jsonl") {
+                    continue;
+                }
+                let meta = if self.latest[idx].as_ref() == Some(&path)
+                    || meta.modified().is_ok_and(|time| time >= recent)
+                {
+                    match fs::symlink_metadata(&path) {
+                        Ok(current) if current.is_file() && !is_link(&current) => current,
+                        _ => {
+                            complete = false;
+                            continue;
+                        }
+                    }
+                } else {
+                    meta
+                };
+                let key = path.to_string_lossy();
+                let modified_ms = modified_ms(&meta);
+                if newest.as_ref().is_none_or(|(time, _)| modified_ms > *time) {
+                    newest = Some((modified_ms, path.clone()));
+                }
+                let mut previous = self
+                    .cache
+                    .files
+                    .get_mut(key.as_ref())
+                    .filter(|entry| entry.provider == name);
+                if let Some(entry) = previous.as_deref_mut()
+                    && entry.modified_ms == modified_ms
+                    && entry.size == meta.len()
+                {
+                    entry.generation = self.generation;
+                    continue;
+                }
+                let parsed = fs::File::open(&path).and_then(|file| match provider {
+                    Provider::Codex => {
+                        parse_codex(file, &path, &meta, previous.as_deref(), &mut scan)
+                    }
+                    Provider::Claude => parse_claude(file, meta.len()).map(|rows| (rows, None)),
+                });
+                let Ok((rows, cursor)) = parsed else {
+                    complete = false;
+                    continue;
+                };
+                scan.activity = true;
+                self.cache.files.insert(
+                    key.into_owned(),
+                    CacheEntry {
+                        provider: name.to_string(),
+                        modified_ms,
+                        size: meta.len(),
+                        rows,
+                        cursor,
+                        generation: self.generation,
+                    },
+                );
+            }
+        }
+        let count = self.cache.files.len();
+        self.latest[idx] = newest.map(|(_, path)| path);
+        if complete {
+            self.cache
+                .files
+                .retain(|_, entry| entry.provider != name || entry.generation == self.generation);
+        }
+        scan.changed = scan.activity || self.cache.files.len() != count;
+        self.dirty |= scan.changed;
+        if !self.loaded[idx] || scan.changed {
+            let rows = merge_rows(
+                self.cache
+                    .files
+                    .values()
+                    .filter(|entry| entry.provider == name)
+                    .flat_map(|entry| entry.rows.iter().cloned())
+                    .collect(),
+            );
+            scan.changed &= self.rows[idx] != rows;
+            self.rows[idx] = rows;
+            self.loaded[idx] = true;
+        }
+        scan
     }
-    rows
-}
-
-pub fn scan_token_usage() -> Vec<UsageRow> {
-    let base = home_dir();
-    scan_token_usage_at(
-        &base.join(".codex").join("sessions"),
-        &base.join(".claude").join("projects"),
-        &base
-            .join(".codex-usage-wrapper")
-            .join("token-usage-cache.json"),
-    )
-}
-
-pub fn scan_token_usage_at(
-    codex_root: &Path,
-    claude_root: &Path,
-    cache_path: &Path,
-) -> Vec<UsageRow> {
-    let cache = fs::read_to_string(cache_path)
-        .ok()
-        .and_then(|body| serde_json::from_str::<UsageCache>(&body).ok())
-        .unwrap_or_default();
-    let mut next = HashMap::new();
-    let mut rows = scan_provider("codex", codex_root, &cache.files, &mut next);
-    rows.extend(scan_provider(
-        "claude",
-        claude_root,
-        &cache.files,
-        &mut next,
-    ));
-    let next_cache = UsageCache {
-        schema_version: 1,
-        files: next,
-    };
-    if let Ok(value) = serde_json::to_value(next_cache) {
-        let _ = write_json(cache_path, &value);
-    }
-    merge_rows(rows)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn rapid_rewrite_and_large_counters_keep_valid_totals() {
+        let root = std::env::temp_dir().join(format!("usage-rewrite-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let file = root.join("log.jsonl");
+        let mut index = UsageIndex::default();
+        let old = r#"{"payload":{"info":{"last_token_usage":{"total_tokens":123}}}}"#;
+        let replacement = r#"{"payload":{"model":"private words","info":{"last_token_usage":{"total_tokens":18446744073709551615}}}}"#;
+        fs::write(&file, format!("{old}\n")).unwrap();
+        index.scan(Provider::Codex, &root);
+        fs::write(&file, format!("{replacement}\n{replacement}\n")).unwrap();
+        index.scan(Provider::Codex, &root);
+        let rows = index.rows(Provider::Codex);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].model, "unknown");
+        assert_eq!(rows[0].events, 2);
+        assert_eq!(rows[0].total_tokens, u64::MAX);
+        fs::remove_file(file).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    #[ignore = "manual performance measurement with synthetic files"]
+    fn live_usage_timing() {
+        let root = std::env::temp_dir().join(format!("usage-timing-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let codex = root.join("codex");
+        let claude = root.join("claude");
+        fs::create_dir(&codex).unwrap();
+        fs::create_dir(&claude).unwrap();
+        let path = codex.join("live.jsonl");
+        let cache = root.join("cache.json");
+        let record = r#"{"type":"event_msg","timestamp":"2026-07-18T01:01:00Z","payload":{"type":"token_count","model":"gpt-5.5","info":{"last_token_usage":{"total_tokens":1250}},"rate_limits":{"limit_id":"codex","primary":{"used_percent":25,"window_minutes":300}}}}"#;
+        for i in 0..2000 {
+            fs::write(claude.join(format!("{i:05}.jsonl")), "{}\n").unwrap();
+        }
+        fs::write(&path, format!("{record}\n").repeat(1000)).unwrap();
+        let mut index = UsageIndex::default();
+        index.scan(Provider::Codex, &codex);
+        index.scan(Provider::Claude, &claude);
+        index.save(&cache);
+        let mut times = vec![];
+        for i in 1..=7 {
+            let mut f = fs::OpenOptions::new().append(true).open(&path).unwrap();
+            writeln!(f, "{record}").unwrap();
+            drop(f);
+            let start = std::time::Instant::now();
+            index.scan(Provider::Codex, &codex);
+            let rows = index.rows(Provider::Codex);
+            times.push(start.elapsed().as_micros());
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].total_tokens, (1000 + i) * 1250);
+        }
+        times.sort();
+        println!(
+            "incremental 2001 files / change one / median {} us {:?}",
+            times[3], times
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
 
     fn write_lines(path: &Path, records: &[Value]) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -367,7 +638,11 @@ mod tests {
         let message = serde_json::json!({"type":"assistant","timestamp":"2026-07-18T02:00:00Z","message":{"id":"msg-1","model":"claude-sonnet-4-5","usage":{"input_tokens":500,"cache_read_input_tokens":200,"cache_creation_input_tokens":100,"output_tokens":300}}});
         write_lines(&claude.join("session.jsonl"), &[message.clone(), message]);
         let cache = root.join("cache.json");
-        let rows = scan_token_usage_at(&codex, &claude, &cache);
+        let mut index = UsageIndex::load(&cache);
+        index.scan(Provider::Codex, &codex);
+        index.scan(Provider::Claude, &claude);
+        let rows = [index.rows(Provider::Codex), index.rows(Provider::Claude)].concat();
+        index.save(&cache);
         assert_eq!(rows.len(), 2);
         assert_eq!(
             rows.iter()
@@ -376,17 +651,46 @@ mod tests {
                 .total_tokens,
             1100
         );
-        assert_eq!(scan_token_usage_at(&codex, &claude, &cache), rows);
+        let mut restored = UsageIndex::load(&cache);
+        assert!(!restored.scan(Provider::Codex, &codex).changed);
+        assert!(!restored.scan(Provider::Claude, &claude).changed);
+        assert_eq!(
+            [
+                restored.rows(Provider::Codex),
+                restored.rows(Provider::Claude)
+            ]
+            .concat(),
+            rows
+        );
         let _ = fs::remove_dir_all(root);
     }
 
     #[test]
-    fn latest_activity_uses_local_session_files() {
+    fn appends_partial_lines_truncation_and_deletion_keep_exact_counts() {
         let root = std::env::temp_dir().join(format!("usage-activity-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        let first = root.join("codex").join("session.jsonl");
-        write_lines(&first, &[serde_json::json!({"type":"event"})]);
-        assert!(latest_modified_ms(&[&root]).is_some());
+        let path = root.join("session.jsonl");
+        let mut index = UsageIndex::default();
+        let provider = Provider::Codex;
+        write_lines(&path, &[serde_json::json!({"payload":{"model":"gpt-5.5"}})]);
+        assert!(index.scan(provider, &root).activity);
+        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        let line = r#"{"payload":{"info":{"last_token_usage":{"total_tokens":10}}}}"#;
+        writeln!(file, "{line}").unwrap();
+        assert!(index.latest_changed(provider));
+        assert!(index.scan(provider, &root).activity);
+        assert_eq!(index.rows(provider)[0].model, "gpt-5.5");
+        write!(file, "{}", &line[..20]).unwrap();
+        index.scan(provider, &root);
+        writeln!(file, "{}", &line[20..]).unwrap();
+        index.scan(provider, &root);
+        assert_eq!(index.rows(provider)[0].total_tokens, 20);
+        drop(file);
+        fs::write(&path, format!("{line}\n")).unwrap();
+        assert!(index.scan(provider, &root).changed);
+        assert_eq!(index.rows(provider)[0].total_tokens, 10);
+        fs::remove_file(path).unwrap();
+        assert!(index.scan(provider, &root).changed);
+        assert!(index.rows(provider).is_empty());
         let _ = fs::remove_dir_all(root);
     }
 }

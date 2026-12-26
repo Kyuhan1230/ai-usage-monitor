@@ -65,12 +65,13 @@ The app processes usage locally. There is no developer-operated analytics server
 1. Download `Codex-Claude-Usage-Setup-<version>.exe` from the [latest GitHub Release](https://github.com/Kyuhan1230/ai-usage-monitor/releases/latest).
 2. Compare its SHA-256 digest with the digest shown on the Release page.
 3. Run the installer. The first launch opens Setup, where either Codex CLI or Claude Code is enough to begin.
-4. Sign in through the tool's own CLI, then select **Check status again → Finish setup**.
+4. In Setup, verify the suggested local path or enter the full path to a trusted `codex.exe` or `claude.exe`. Select **Review file** and check the path and SHA-256 in the Windows confirmation dialog. Repeat this after a CLI binary changes. The first upgrade to 1.2.18 also requires this step.
+5. Sign in through the tool's own CLI, then select **Check status again → Finish setup**.
 
 > [!WARNING]
 > The current Windows installer is **not Authenticode-signed**. The SignPath Foundation application was not approved on 2026-07-23 because the project does not yet have enough external adoption and independent references. Windows SmartScreen may therefore show **Unknown publisher**. This status is disclosed rather than hidden.
 
-The in-app updater uses a separate Tauri cryptographic signature and refuses files that fail verification. That protects update integrity, but it does not create a trusted Windows publisher identity.
+From 1.2.18 onward, the updater requires the signed version to match the announced version and checks the exact GitHub installer URL before downloading. That protects update integrity, but it does not create a trusted Windows publisher identity.
 
 Before running an unsigned beta:
 
@@ -79,7 +80,7 @@ Before running an unsigned beta:
 - Review the [privacy policy](docs/PRIVACY.md), [security policy](SECURITY.md), and [code-signing policy](docs/CODE_SIGNING_POLICY.md).
 - If you prefer not to run an unsigned binary, [build from source](#build-from-source) or wait for a future signed release.
 
-The installer does not bundle Codex CLI or Claude Code. In interactive mode it can offer to run each provider's official installer only after separate opt-in confirmation. It does not download WebView2 automatically.
+Install the standalone CLI from the provider's official guide if needed. The installer does not download CLI scripts or WebView2. The app accepts native executables only and skips npm command shims.
 
 The project currently publishes an NSIS installer, not a portable ZIP.
 
@@ -90,7 +91,7 @@ The project currently publishes an NSIS installer, not a portable ZIP.
 - Does **not** store authentication tokens, browser cookies, prompts, or response text.
 - Stores status, settings, history, and derived analytics under `~/.codex-usage-wrapper`.
 - Opens no local HTTP server or listening port.
-- Runs no always-on collection CLI; with automatic checks enabled, Codex is checked every three minutes while the app runs, and Claude remains activity-triggered (at least five minutes apart).
+- **Auto-refresh** follows local changes. With automatic checks enabled, visible and approved Codex runs every three minutes. Claude checks run as needed at least five minutes apart.
 - Contacts GitHub Releases to check for updates. Provider network requests are made by the respective CLIs.
 
 See [PRIVACY.md](docs/PRIVACY.md) for the complete data and network inventory.
@@ -98,6 +99,8 @@ See [PRIVACY.md](docs/PRIVACY.md) for the complete data and network inventory.
 ## Screens
 
 Use the checkboxes at the top of the compact view to show Codex, Claude, or both. Hiding a tool keeps its login and history; it also excludes the tool from the app's display and refreshes until it is shown again.
+
+Turn on **Auto-refresh** in the compact window or Setup. The app watches for local session changes, reads recent Codex quota events and follows Claude statusLine updates. The compact window, Insights, token details, taskbar and tray update together. **Refresh** still requests a fresh reading manually. Turning off automatic checks stops session monitoring and automatic CLI requests. An installed Claude statusLine hook can still deliver updates.
 
 The widget on the primary monitor's horizontal taskbar shows the lowest remaining limit for each visible tool. When both are shown, they appear side by side; Setup lets you choose their order. When only one is shown, it uses the full widget size. Hover over the tray icon to see the visible tools' limits. Stale values and failed refreshes are indicated.
 
@@ -151,19 +154,20 @@ The taskbar widget keeps a small WebView2 window open when the main window is cl
 flowchart LR
     A["Manual refresh"] --> B["One Codex app-server request"]
     A --> C["One Claude /usage fallback"]
-    P["Optional Codex check every 3 minutes"] --> B
-    D["Optional Claude activity detection"] --> E["At least 5 minutes apart"]
+    D["Codex every 3 min or Claude activity / stale data"] --> E["Approved CLI only, Claude at least 5 min apart"]
+    E --> B
     E --> C
     F["Claude statusLine event"] --> G["Local status JSON"]
     B --> G
     C --> G
     H["Local session JSONL"] --> I["Incremental token totals"]
+    H --> L["Recent Codex quota events"] --> G
     G --> J["Forecasts, alerts, recommendations"]
     I --> J
     J --> K["Local app window"]
 ```
 
-Codex collection requests only `account/rateLimits/read` from the installed CLI's app server. Claude uses `statusLine` events and a one-shot `/usage` fallback when an initial value is needed. Session readers aggregate token numbers incrementally without copying prompt or response bodies into analytics.
+Codex collection requests only `account/rateLimits/read` from the installed CLI's app server. Claude uses `statusLine` events and a one-shot `/usage` fallback. Session readers aggregate token numbers without copying prompt or response bodies into analytics.
 
 For the design rationale, formulas, confidence thresholds, anomaly rules, WebView lifecycle, and unsigned-beta tradeoffs, read [Building a Windows quota forecaster for Codex CLI and Claude Code](docs/ENGINEERING_STORY.md).
 

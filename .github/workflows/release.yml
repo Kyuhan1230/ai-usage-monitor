@@ -5,20 +5,27 @@ on:
     tags:
       - "v*.*.*"
 
-permissions:
-  contents: write
+permissions: {}
+
+env:
+  RELEASE_TAG: ${{ github.ref_name }}
+  GH_REPO: ${{ github.repository }}
 
 concurrency:
   group: release-publication
   cancel-in-progress: false
 
 jobs:
-  release-windows:
+  build:
+    if: github.repository == 'Kyuhan1230/ai-usage-monitor' && github.ref_type == 'tag'
+    permissions:
+      contents: read
+    outputs:
+      installer: ${{ steps.candidate.outputs.artifact-id }}
+      verifier: ${{ steps.verifier.outputs.artifact-id }}
+      sha256: ${{ steps.digest.outputs.sha256 }}
     runs-on: windows-latest
     timeout-minutes: 60
-    environment: production-release
-    env:
-      RELEASE_TAG: ${{ github.ref_name }}
 
     steps:
       - name: Check out repository
@@ -31,13 +38,14 @@ jobs:
         uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: 22.12.0
-          cache: npm
 
       - name: Set up Rust
-        uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable 2026-07-23
+        uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable snapshot
+        with:
+          toolchain: stable
 
       - name: Install frontend build tooling
-        run: npm ci
+        run: npm ci --ignore-scripts
 
       - name: Verify tag matches package version
         shell: pwsh
@@ -53,54 +61,183 @@ jobs:
             throw "Release tag commit $env:GITHUB_SHA is not origin/main tip $mainTip"
           }
 
+      - name: Check Windows dependencies and test updater verification
+        run: |
+          npm run audit:windows
+          if ($LASTEXITCODE) { throw "Dependency review failed" }
+          npm run test:signatures
+
       - name: Run Rust and UI tests
         run: npm test
 
-      - name: Build Tauri NSIS installer
-        run: npm run dist
+      - name: Build without signing credentials
+        run: node ./node_modules/@tauri-apps/cli/tauri.js build --bundles nsis --config src-tauri/tauri.ci.conf.json -- --locked
+
+      - name: Record installer identity
+        id: digest
+        shell: pwsh
+        run: |
+          $files = @(Get-ChildItem src-tauri/target/release/bundle/nsis -File -Filter "*-setup.exe")
+          if ($files.Count -ne 1 -or $files[0].Length -le 0 -or $files[0].Length -gt 20MB) { throw "Invalid installer" }
+          Copy-Item -LiteralPath $files[0].FullName -Destination candidate.exe
+          $hash = (Get-FileHash candidate.exe -Algorithm SHA256).Hash
+          "sha256=$hash" >> $env:GITHUB_OUTPUT
+          "Candidate $env:GITHUB_SHA SHA-256 $hash" >> $env:GITHUB_STEP_SUMMARY
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        id: candidate
+        with:
+          name: candidate-${{ github.sha }}-${{ github.run_attempt }}
+          path: candidate.exe
+          if-no-files-found: error
+          retention-days: 7
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        id: verifier
+        with:
+          name: verifier-${{ github.sha }}-${{ github.run_attempt }}
+          path: src-tauri/target/debug/examples/verify_updater_signature.exe
+          if-no-files-found: error
+          retention-days: 7
+
+  sign:
+    needs: build
+    environment: production-release
+    runs-on: windows-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      signature: ${{ steps.signature.outputs.artifact-id }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          artifact-ids: ${{ needs.build.outputs.installer }}
+          merge-multiple: true
+          path: unsigned
+
+      - name: Verify the release ref and pinned signing tool
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EXPECTED: ${{ needs.build.outputs.sha256 }}
+        run: |
+          if ($env:RELEASE_TAG -cnotmatch '^v\d+\.\d+\.\d+$') { throw "Invalid release tag" }
+          $tip = gh api "repos/$env:GH_REPO/commits/main" --jq .sha
+          if ($LASTEXITCODE -or $tip -ne $env:GITHUB_SHA) { throw "main changed" }
+          if ((Get-FileHash unsigned/candidate.exe -Algorithm SHA256).Hash -ne $env:EXPECTED) { throw "Installer changed" }
+          # Same native signer and SHA-512 as package-lock.json.
+          $ProgressPreference = 'SilentlyContinue'
+          Invoke-WebRequest 'https://registry.npmjs.org/@tauri-apps/cli-win32-x64-msvc/-/cli-win32-x64-msvc-2.13.1.tgz' -OutFile signer.tgz
+          $digest = [Convert]::ToBase64String([Convert]::FromHexString((Get-FileHash signer.tgz -Algorithm SHA512).Hash))
+          if ($digest -cne 'FR5e6ti5NKQxoq8fZ3CIYHg+vXIToeLqoZrWmxFvL4RexfKSzdXvm/1ZBtjSYL6EEZoXqYGn/iLzxUT6CrHJFQ==') { throw "Signer digest mismatch" }
+          tar -xzf signer.tgz package/cli.win32-x64-msvc.node
+          if ($LASTEXITCODE) { throw "Signer missing" }
+
+      - name: Bind the checked installer to the release version
+        shell: pwsh
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-
-      - name: Normalize installer and updater signature
-        shell: pwsh
         run: |
-          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
-          $matches = @(Get-ChildItem src-tauri/target/release/bundle/nsis -File -Filter "*-setup.exe")
-          if ($matches.Count -ne 1) { throw "Expected one NSIS installer, found $($matches.Count)" }
-          if ($matches[0].Length -gt 20MB) { throw "Installer exceeds 20 MB: $([math]::Round($matches[0].Length / 1MB, 2)) MB" }
-          $sourceSignature = "$($matches[0].FullName).sig"
-          if (-not (Test-Path -LiteralPath $sourceSignature)) { throw "Updater signature is missing: $sourceSignature" }
-          New-Item -ItemType Directory -Force release-assets | Out-Null
-          Copy-Item -LiteralPath $matches[0].FullName -Destination "release-assets/Codex-Claude-Usage-Setup-$version.exe"
-          # README convenience alias only; latest.json keeps the versioned installer URL.
-          Copy-Item -LiteralPath $matches[0].FullName -Destination "release-assets/Codex-Claude-Usage-Setup.exe"
-          Copy-Item -LiteralPath $sourceSignature -Destination "release-assets/Codex-Claude-Usage-Setup-$version.exe.sig"
+          if (!$env:TAURI_SIGNING_PRIVATE_KEY) { throw "No release key" }
+          node -e "require('./package/cli.win32-x64-msvc.node').run(['signer','sign','--app-version',process.env.RELEASE_TAG.slice(1),'unsigned/candidate.exe'],'tauri',err=>{if(err)process.exitCode=1})" | Out-Null
+          if ($LASTEXITCODE -or !(Test-Path unsigned/candidate.exe.sig)) { throw "Signing failed" }
 
-      - name: Create and verify updater manifest
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        id: signature
+        with:
+          name: signature-${{ github.sha }}-${{ github.run_attempt }}
+          path: unsigned/candidate.exe.sig
+          if-no-files-found: error
+          retention-days: 7
+
+  verify:
+    needs: [build, sign]
+    runs-on: windows-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      assets: ${{ steps.assets.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          artifact-ids: ${{ needs.build.outputs.installer }},${{ needs.build.outputs.verifier }},${{ needs.sign.outputs.signature }}
+          merge-multiple: true
+          path: artifacts
+
+      - name: Verify updater signature, signed version and manifest
         shell: pwsh
+        env:
+          EXPECTED: ${{ needs.build.outputs.sha256 }}
         run: |
-          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $version = $env:RELEASE_TAG.Substring(1)
+          if ((Get-FileHash artifacts/candidate.exe -Algorithm SHA256).Hash -ne $env:EXPECTED) { throw "Installer changed" }
+          New-Item -ItemType Directory release-assets | Out-Null
           $installer = "release-assets/Codex-Claude-Usage-Setup-$version.exe"
           $signature = "$installer.sig"
           $manifest = "release-assets/latest.json"
-          $notes = "Codex Claude Usage $version 업데이트입니다. 업데이트 후 앱이 다시 시작되며 사용 기록은 유지됩니다."
-          npm run create:updater-manifest -- $signature $manifest $notes
-          if ($LASTEXITCODE -ne 0) { throw "Creating updater manifest failed" }
-          npm run verify:updater-manifest -- $manifest $installer $signature $env:RELEASE_TAG
-          if ($LASTEXITCODE -ne 0) { throw "Local updater manifest verification failed" }
-          npm run verify:updater-signature -- src-tauri/tauri.conf.json $installer $signature
-          if ($LASTEXITCODE -ne 0) { throw "Local updater signature verification failed" }
+          Copy-Item -LiteralPath artifacts/candidate.exe -Destination $installer
+          Copy-Item -LiteralPath artifacts/candidate.exe -Destination "release-assets/Codex-Claude-Usage-Setup.exe"
+          Copy-Item -LiteralPath artifacts/candidate.exe.sig -Destination $signature
+          .\artifacts\verify_updater_signature.exe src-tauri/tauri.conf.json $installer $signature $version
+          if ($LASTEXITCODE) { throw "Updater signature verification failed" }
+          $notes = "자동 갱신과 업데이트 검증을 개선했습니다. 업데이트 후 설정에서 사용할 CLI 실행 파일을 한 번 확인해 주세요."
+          node scripts/create-updater-manifest.js $signature $manifest $notes
+          if ($LASTEXITCODE) { throw "Manifest creation failed" }
+          node scripts/verify-updater-manifest.js $manifest $installer $signature $env:RELEASE_TAG
+          if ($LASTEXITCODE) { throw "Updater manifest verification failed" }
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        id: assets
+        with:
+          name: assets-${{ github.sha }}-${{ github.run_attempt }}
+          path: release-assets/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: [build, verify]
+    runs-on: windows-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          artifact-ids: ${{ needs.verify.outputs.assets }}
+          merge-multiple: true
+          path: release-assets
+
+      - name: Confirm the verified installer still matches the main tip
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EXPECTED: ${{ needs.build.outputs.sha256 }}
+        run: |
+          $tip = gh api "repos/$env:GH_REPO/commits/main" --jq .sha
+          if ($LASTEXITCODE -or $tip -ne $env:GITHUB_SHA) { throw "main changed" }
+          $files = @(Get-ChildItem release-assets -File -Filter '*.exe')
+          if ($files.Count -ne 2) { throw "Expected two installer names" }
+          foreach ($file in $files) {
+            if ((Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash -ne $env:EXPECTED) { throw "Installer changed" }
+          }
 
       - name: Create or update draft GitHub Release
         shell: pwsh
         run: |
-          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $version = $env:RELEASE_TAG.Substring(1)
           $installer = (Resolve-Path "release-assets/Codex-Claude-Usage-Setup-$version.exe").Path
           $directInstaller = (Resolve-Path "release-assets/Codex-Claude-Usage-Setup.exe").Path
           $signature = (Resolve-Path "release-assets/Codex-Claude-Usage-Setup-$version.exe.sig").Path
           $manifest = (Resolve-Path "release-assets/latest.json").Path
           $releaseNotice = @(
+            '자동 갱신을 켜면 로컬 세션 변경이 열린 창과 작업표시줄에 반영됩니다. 설정에서 사용할 Codex와 Claude 실행 파일을 한 번 확인해 주세요. 기존 기록은 유지됩니다.'
+            ''
             '> [!WARNING]'
             '> 이 설치 파일은 SignPath Foundation 승인 전이므로 Authenticode 코드 서명이 적용되지 않았습니다. Windows SmartScreen에 `알 수 없는 게시자` 경고가 표시될 수 있습니다.'
             '>'
@@ -112,16 +249,16 @@ jobs:
             if (-not $release.isDraft) { throw "Refusing to replace an already published release" }
             gh release upload $env:RELEASE_TAG $installer $directInstaller $signature $manifest --clobber
           } else {
-            gh release create $env:RELEASE_TAG $installer $directInstaller $signature $manifest --draft --title "Codex Claude Usage $version" --notes $releaseNotice --generate-notes
+            gh release create $env:RELEASE_TAG $installer $directInstaller $signature $manifest --draft --verify-tag --title "Codex Claude Usage $version" --notes $releaseNotice --generate-notes
           }
           if ($LASTEXITCODE -ne 0) { throw "Uploading release asset failed" }
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Verify draft release bytes and updater signature
+      - name: Verify all draft release bytes against the verified artifact
         shell: pwsh
         run: |
-          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $version = $env:RELEASE_TAG.Substring(1)
           $expected = @(
             "Codex-Claude-Usage-Setup-$version.exe",
             "Codex-Claude-Usage-Setup.exe",
@@ -147,13 +284,7 @@ jobs:
             $remoteHash = (Get-FileHash -LiteralPath (Join-Path $remoteDir $name) -Algorithm SHA256).Hash
             if ($localHash -ne $remoteHash) { throw "Draft release hash mismatch: $name" }
           }
-          $remoteInstaller = Join-Path $remoteDir "Codex-Claude-Usage-Setup-$version.exe"
-          $remoteSignature = "$remoteInstaller.sig"
-          $remoteManifest = Join-Path $remoteDir 'latest.json'
-          npm run verify:updater-manifest -- $remoteManifest $remoteInstaller $remoteSignature $env:RELEASE_TAG
-          if ($LASTEXITCODE -ne 0) { throw "Remote updater manifest verification failed" }
-          npm run verify:updater-signature -- src-tauri/tauri.conf.json $remoteInstaller $remoteSignature
-          if ($LASTEXITCODE -ne 0) { throw "Remote updater signature verification failed" }
+          # Exact byte equality includes the verified manifest and detached signature.
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
@@ -208,7 +339,7 @@ jobs:
       - name: Post-publish canary for updater manifest
         shell: pwsh
         run: |
-          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $version = $env:RELEASE_TAG.Substring(1)
           $url = "https://github.com/Kyuhan1230/ai-usage-monitor/releases/latest/download/latest.json"
           $manifest = $null
           $lastFailure = "No response"
@@ -232,3 +363,5 @@ jobs:
           if ($null -eq $platform) { throw "Published manifest is missing windows-x86_64" }
           if ($platform.url -ne $expectedUrl) { throw "Published installer URL mismatch: $($platform.url)" }
           if ([string]::IsNullOrWhiteSpace([string]$platform.signature)) { throw "Published manifest signature is empty" }
+          $verifiedManifest = Get-Content release-assets/latest.json -Raw | ConvertFrom-Json
+          if ($platform.signature -cne $verifiedManifest.platforms.'windows-x86_64'.signature) { throw "Published signature changed" }

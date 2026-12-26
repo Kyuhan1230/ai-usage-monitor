@@ -33,9 +33,20 @@ async function main() {
   };
   let failWrite = false;
   let failSnapshot = false;
+  let collections = 0;
+  const events = {};
+  const browserEvents = {};
+  const timers = [];
+  snapshot.monitoring = { enabled: true };
   const app = {
     snapshot: async () => { if (failSnapshot) throw new Error("snapshot failed"); return snapshot; },
     onPreferencesChanged: async () => {},
+    setActivityMonitoring: async (enabled) => {
+      if (failWrite) throw new Error("write failed");
+      snapshot.monitoring.enabled = enabled;
+      return snapshot.monitoring;
+    },
+    refreshSnapshot: async () => { collections++; return snapshot; },
     setProviderHidden: async (provider, hidden) => {
       if (failWrite) throw new Error("write failed");
       snapshot.hiddenProviders = snapshot.hiddenProviders.filter((name) => name !== provider);
@@ -44,22 +55,66 @@ async function main() {
     },
   };
   const document = {
+    addEventListener: (event, handler) => { browserEvents[event] = handler; },
     getElementById: (id) => elements[id],
     querySelector: (selector) => cards[selector.match(/data-tool="(codex|claude)"/)[1]],
   };
   const context = {
-    document, setInterval() {}, clearInterval() {}, setTimeout, clearTimeout,
+    document, setInterval(fn) { timers.push(fn); }, clearInterval() {}, setTimeout, clearTimeout,
     window: {
-      usageApp: app,
+      __TAURI__: { core: {}, event: { listen: async (name, handler) => { events[name] = handler; } } },
+      addEventListener: (name, handler) => { browserEvents[name] = handler; },
       usageProviderView: require(path.join(ui, "provider-view.js")),
       usageStatusHealth: require(path.join(ui, "status-health.js")),
     },
   };
-  vm.runInNewContext(fs.readFileSync(path.join(ui, "compact.js"), "utf8"), context);
+  vm.createContext(context);
+  vm.runInContext(fs.readFileSync(path.join(ui, "bridge.js"), "utf8"), context);
+  Object.assign(context.window.usageApp, app);
+  vm.runInContext(fs.readFileSync(path.join(ui, "compact.js"), "utf8"), context);
   await new Promise((resolve) => setImmediate(resolve));
   assert.strictEqual(elements["show-codex"].checked, true);
   assert.strictEqual(elements["show-claude"].checked, true);
   assert.strictEqual(cards.claude.hidden, false);
+  assert.strictEqual(elements["auto-refresh"].checked, true);
+  snapshot.codex.limits.five_hour = { remaining_percent: 73 };
+  snapshot.refresh = { state: "running", running: ["claude"] };
+  await events["usage-changed"]();
+  assert.strictEqual(elements["codex-five-hour"].textContent, "73%");
+  assert.strictEqual(elements["claude-state"].textContent, "갱신 중");
+  assert.strictEqual(elements.refresh.disabled, true);
+  snapshot.refresh = { state: "partial", errors: { claude: "usage_unavailable" } };
+  snapshot.codex.ageMs = 600001;
+  await events["usage-changed"]();
+  assert.strictEqual(elements["codex-state"].textContent, "오래됨");
+  assert.strictEqual(elements["claude-state"].textContent, "갱신 실패");
+  elements["auto-refresh"].checked = false;
+  await elements["auto-refresh"].listeners.change();
+  assert.strictEqual(snapshot.monitoring.enabled, false);
+  await browserEvents.focus();
+  await timers[0]();
+  assert.strictEqual(collections, 0, "캐시 재표시가 CLI 수집을 실행하면 안 됩니다.");
+  await elements.refresh.listeners.click();
+  assert.strictEqual(collections, 1);
+  document.hidden = true;
+  snapshot.codex.limits.five_hour.remaining_percent = 64;
+  await events["usage-changed"]();
+  assert.strictEqual(elements["codex-five-hour"].textContent, "73%");
+  document.hidden = false;
+  await browserEvents.visibilitychange();
+  assert.strictEqual(elements["codex-five-hour"].textContent, "64%");
+  let resolveFirst;
+  context.window.usageApp.snapshot = () => new Promise((resolve) => { resolveFirst = resolve; });
+  const firstRead = events["usage-changed"]();
+  let reads = 0;
+  context.window.usageApp.snapshot = async () => { reads++; return app.snapshot(); };
+  const burst = Array.from({ length: 10000 }, () => events["usage-changed"]());
+  resolveFirst({ ...snapshot, codex: { ...snapshot.codex, limits: {} } });
+  await Promise.all([firstRead, ...burst]);
+  assert.strictEqual(reads, 1, "대기 중 변경 신호 10,000개는 후속 읽기 한 번으로 처리해야 합니다.");
+  assert.strictEqual(collections, 1, "추가 CLI 실행이 없어야 합니다.");
+  context.window.usageApp.snapshot = app.snapshot;
+  assert.strictEqual(elements["codex-five-hour"].textContent, "64%");
 
   elements["show-claude"].checked = false;
   await elements["show-claude"].listeners.change();
@@ -74,6 +129,10 @@ async function main() {
   assert.strictEqual(cards.claude.hidden, false, "다시 켜면 저장된 Claude 사용량이 돌아와야 합니다.");
 
   failWrite = true;
+  elements["auto-refresh"].checked = true;
+  await elements["auto-refresh"].listeners.change();
+  assert.strictEqual(elements["auto-refresh"].checked, false);
+  assert.strictEqual(elements["auto-refresh"].disabled, false);
   elements["show-claude"].checked = false;
   await elements["show-claude"].listeners.change();
   assert.strictEqual(elements["show-claude"].checked, true, "저장 실패 시 실제 설정으로 되돌려야 합니다.");
@@ -107,7 +166,7 @@ async function main() {
     { provider: "codex", percent: 22, stale: false, tooltip: "Codex" },
     { provider: "claude", percent: 5, stale: false, tooltip: "Claude" },
   ], light: true };
-  let preferencesChanged;
+  let preferencesChanged, usageChanged;
   const taskbarContext = {
     document: {
       getElementById: (id) => taskbarElements[id],
@@ -115,7 +174,10 @@ async function main() {
     },
     window: { __TAURI__: {
       core: { invoke: async () => usage },
-      event: { listen: async (_name, callback) => { preferencesChanged = callback; } },
+      event: { listen: async (name, callback) => {
+        if (name === "usage-changed") usageChanged = callback;
+        if (name === "usage-preferences-changed") preferencesChanged = callback;
+      } },
     } },
     setInterval() {},
   };
@@ -128,6 +190,9 @@ async function main() {
   assert.strictEqual(body.classList.contains("dual"), true);
   assert.strictEqual(taskbarElements["claude-value"].classList.contains("critical"), true);
   assert.strictEqual(taskbarElements["codex-value"].classList.contains("critical"), false);
+  usage.providers[0].percent = 21;
+  await usageChanged();
+  assert.strictEqual(taskbarElements["codex-value"].textContent, "21%");
   for (const [percent, expected] of [[16, null], [15, "caution"], [11, "caution"], [10, "warning"], [6, "warning"], [5, "critical"], [0, "critical"]]) {
     usage = { providers: [{ provider: "codex", percent, stale: false, tooltip: "Codex" }], light: true };
     await preferencesChanged();

@@ -1,23 +1,27 @@
+mod activity;
 mod analytics;
 mod collector;
+mod datetime;
 mod hook;
+mod monitor;
 mod storage;
 mod taskbar_widget;
 mod tray_usage;
 mod update;
 mod usage;
 
-use crate::analytics::{STATUS_FRESHNESS_MS, build_analytics};
+use crate::analytics::STATUS_FRESHNESS_MS;
 use crate::collector::{
-    AuthProbe, CliState, capture_claude, capture_codex, claude_cli_state, codex_cli_state,
-    probe_claude_auth, probe_codex_auth, resolve_claude_command, resolve_codex_command,
+    AuthProbe, CliState, claude_cli_state, codex_cli_state, probe_claude_auth, probe_codex_auth,
+    resolve_claude_command, resolve_codex_command,
 };
-use crate::storage::{data_dir, read_history, read_json, write_json};
+#[cfg(windows)]
+use crate::collector::{inspect_trusted_cli, save_cli_approval};
+use crate::storage::{data_dir, read_json, write_json};
 use serde_json::{Map, Value, json};
-use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tauri::ipc::Channel;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -25,12 +29,13 @@ use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindo
 use tauri_plugin_notification::NotificationExt;
 
 struct RuntimeState {
-    refresh_guard: Mutex<()>,
+    setup_check: Mutex<()>,
+    manual_check: Mutex<()>,
+    monitor: OnceLock<std::sync::mpsc::SyncSender<monitor::Request>>,
     refresh: Mutex<Value>,
     window: Mutex<WindowState>,
     provider_auth: Mutex<ProviderAuthCache>,
     last_alert_signature: Mutex<String>,
-    last_claude_collection_ms: Mutex<i64>,
 }
 
 #[derive(Clone, Default)]
@@ -48,7 +53,9 @@ struct WindowState {
 impl Default for RuntimeState {
     fn default() -> Self {
         Self {
-            refresh_guard: Mutex::new(()),
+            setup_check: Mutex::new(()),
+            manual_check: Mutex::new(()),
+            monitor: OnceLock::new(),
             refresh: Mutex::new(json!({"state":"idle","completedAt":Value::Null,"errors":{}})),
             window: Mutex::new(WindowState {
                 always_on_top: false,
@@ -56,15 +63,14 @@ impl Default for RuntimeState {
             }),
             provider_auth: Mutex::new(ProviderAuthCache::default()),
             last_alert_signature: Mutex::new(stored_notification_signature()),
-            last_claude_collection_ms: Mutex::new(0),
         }
     }
 }
 
-const ACTIVITY_CHECK_INTERVAL: Duration = Duration::from_secs(60);
-const CODEX_REFRESH_INTERVAL: Duration = Duration::from_secs(180);
+const ACTIVITY_CHECK_INTERVAL: Duration = Duration::from_millis(500);
 const AUTH_PROBE_TIMEOUT: Duration = Duration::from_secs(25);
-const CLAUDE_REFRESH_COOLDOWN_MS: i64 = 5 * 60 * 1000;
+const CODEX_REFRESH_INTERVAL: Duration = Duration::from_secs(180);
+const AUTO_REFRESH_COOLDOWN_MS: i64 = 5 * 60 * 1000;
 const UPDATE_MONITOR_MAX_SLEEP: Duration = Duration::from_secs(60 * 60);
 const UPDATE_MONITOR_BUSY_SLEEP: Duration = Duration::from_secs(60);
 const UPDATE_MONITOR_ERROR_SLEEP: Duration = Duration::from_secs(15 * 60);
@@ -85,46 +91,17 @@ fn monitoring_snapshot() -> Value {
         "mode": "codex_periodic_claude_activity",
         "codexIntervalMs": CODEX_REFRESH_INTERVAL.as_millis() as u64,
         "checkIntervalMs": ACTIVITY_CHECK_INTERVAL.as_millis() as u64,
-        "minimumRefreshIntervalMs": CLAUDE_REFRESH_COOLDOWN_MS,
+        "minimumRefreshIntervalMs": AUTO_REFRESH_COOLDOWN_MS,
     })
-}
-
-fn codex_refresh_due(next_check: Option<Instant>, now: Instant) -> bool {
-    next_check.is_none_or(|deadline| now >= deadline)
-}
-
-fn has_new_activity(previous: Option<u64>, current: Option<u64>) -> bool {
-    match (previous, current) {
-        (Some(before), Some(after)) => after > before,
-        (None, Some(_)) => true,
-        _ => false,
-    }
-}
-
-fn claude_refresh_cooldown_elapsed(last_claude_collection_ms: i64, now_ms: i64) -> bool {
-    now_ms - last_claude_collection_ms >= CLAUDE_REFRESH_COOLDOWN_MS
-}
-
-fn automatic_refresh_decision(
-    pending_activity: bool,
-    changed: bool,
-    cooldown_elapsed: bool,
-) -> (bool, bool) {
-    let pending_activity = pending_activity || changed;
-    if pending_activity && cooldown_elapsed {
-        (false, true)
-    } else {
-        (pending_activity, false)
-    }
 }
 
 fn status_age_ms(status: Option<&Value>) -> Value {
     let captured = status
         .and_then(|value| value.get("captured_at"))
         .and_then(Value::as_str)
-        .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok());
+        .and_then(crate::datetime::parse);
     captured
-        .map(|value| (chrono::Utc::now().timestamp_millis() - value.timestamp_millis()).max(0))
+        .map(|value| (crate::datetime::now_ms() - crate::datetime::millis(value)).max(0))
         .map(Value::from)
         .unwrap_or(Value::Null)
 }
@@ -210,10 +187,6 @@ fn hidden_providers() -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn is_hidden(provider: &str) -> bool {
-    hidden_providers().iter().any(|name| name == provider)
-}
-
 fn update_hidden_provider(provider: &str, hidden: bool) -> Result<Vec<String>, String> {
     if provider != "codex" && provider != "claude" {
         return Err(format!("알 수 없는 공급자입니다: {provider}"));
@@ -254,6 +227,7 @@ fn snapshot_value(app: &AppHandle) -> Value {
     let codex = read_json(&directory.join("status.json"));
     let claude = read_json(&directory.join("claude-status.json"));
     let analytics = read_json(&directory.join("analytics.json"));
+    let hidden = hidden_providers();
     let window = state.window.lock().expect("window state lock").clone();
     let refresh = state.refresh.lock().expect("refresh state lock").clone();
     let provider_auth = state
@@ -262,9 +236,9 @@ fn snapshot_value(app: &AppHandle) -> Value {
         .expect("provider auth state lock")
         .clone();
     json!({
-        "capturedAt": chrono::Utc::now().to_rfc3339(),
+        "capturedAt": crate::datetime::iso(time::OffsetDateTime::now_utc()),
         "details": {"running": app.get_webview_window("details").is_some(), "mode": "embedded"},
-        "capture": {"mode":"on_demand", "codexFreshnessMs":STATUS_FRESHNESS_MS, "claudeFreshnessMs":STATUS_FRESHNESS_MS},
+        "capture": {"mode":"local_and_on_demand", "codexFreshnessMs":STATUS_FRESHNESS_MS, "claudeFreshnessMs":STATUS_FRESHNESS_MS},
         "monitoring": monitoring_snapshot(),
         "refresh": refresh,
         "analytics": analytics,
@@ -276,25 +250,28 @@ fn snapshot_value(app: &AppHandle) -> Value {
         },
         "claude": {
             "connected": claude.as_ref().and_then(|value| value.get("parse_status")).and_then(Value::as_str) == Some("ok"),
-            "hookInstalled": hook::hook_installed(),
             "ageMs": status_age_ms(claude.as_ref()),
             "status": claude,
             "limits": limits_by_type(claude.as_ref())
         },
         "providers": {
-            "codex": {"authState": cached_auth_state(&provider_auth.codex), "hidden": is_hidden("codex")},
-            "claude": {"authState": cached_auth_state(&provider_auth.claude), "hidden": is_hidden("claude")}
+            "codex": {"authState": cached_auth_state(&provider_auth.codex), "hidden": hidden.iter().any(|name| name == "codex")},
+            "claude": {"authState": cached_auth_state(&provider_auth.claude), "hidden": hidden.iter().any(|name| name == "claude")}
         },
-        "hiddenProviders": hidden_providers(),
+        "hiddenProviders": hidden,
         "taskbarProvider": taskbar_preferred_provider(),
         "window": {"alwaysOnTop":window.always_on_top,"opacity":window.opacity},
         "launchAtLogin": launch_at_login()
     })
 }
 
-fn setup_snapshot_value(app: &AppHandle) -> Value {
-    let codex_state = codex_cli_state();
-    let claude_state = claude_cli_state();
+fn setup_snapshot_value(app: &AppHandle) -> Result<Value, String> {
+    let state = app.state::<RuntimeState>();
+    let _probe = state
+        .setup_check
+        .try_lock()
+        .map_err(|_| "이미 로그인 상태를 확인하고 있습니다.")?;
+
     let (codex_auth, claude_auth) = std::thread::scope(|scope| {
         // 8초는 백신·EDR이 CLI 첫 실행을 검사하는 환경에서 부족해 오탐을 만든다.
         // 확인이 늦는 것보다 확인하지 못했다고 잘못 단정하는 쪽이 해롭다.
@@ -323,18 +300,26 @@ fn setup_snapshot_value(app: &AppHandle) -> Value {
         cached.claude = Some(claude_auth.clone());
     }
     let mut snapshot = snapshot_value(app);
-    snapshot.as_object_mut().expect("snapshot object").insert("setup".into(), json!({
-        "codexCommand": codex_state == CliState::Ready,
-        "codexCommandState": codex_state.as_str(),
-        "codexAuth": auth_probe_value(&codex_auth),
-        "claudeCommand": claude_state == CliState::Ready,
-        "claudeCommandState": claude_state.as_str(),
-        "claudeAuth": auth_probe_value(&claude_auth),
-        "onboardingComplete": onboarding_complete(),
-        "hiddenProviders": hidden_providers(),
-        "hookCommand": format!("\"{}\" --claude-status-hook", std::env::current_exe().map(|path| path.display().to_string()).unwrap_or_default())
-    }));
-    snapshot
+    let codex_state = codex_cli_state(&codex_auth);
+    let claude_state = claude_cli_state(&claude_auth);
+    snapshot["claude"]["hookInstalled"] = Value::Bool(hook::hook_installed());
+    let _ = app.emit("usage-changed", ());
+    snapshot.as_object_mut().expect("snapshot object").insert(
+        "setup".into(),
+        json!({
+            "codexPath": collector::suggested_cli("codex"),
+            "claudePath": collector::suggested_cli("claude"),
+            "codexCommand": codex_state == CliState::Ready,
+            "codexCommandState": codex_state.as_str(),
+            "codexAuth": auth_probe_value(&codex_auth),
+            "claudeCommand": claude_state == CliState::Ready,
+            "claudeCommandState": claude_state.as_str(),
+            "claudeAuth": auth_probe_value(&claude_auth),
+            "onboardingComplete": onboarding_complete(),
+            "hiddenProviders": hidden_providers()
+        }),
+    );
+    Ok(snapshot)
 }
 
 fn auth_probe_value(probe: &AuthProbe) -> Value {
@@ -379,7 +364,7 @@ fn persist_notification_signature(signature: &str) {
         &json!({
             "schemaVersion": 1,
             "signature": signature,
-            "updatedAt": chrono::Utc::now().to_rfc3339(),
+            "updatedAt": crate::datetime::iso(time::OffsetDateTime::now_utc()),
         }),
     );
 }
@@ -523,188 +508,83 @@ fn notify_alerts(app: &AppHandle, report: &Value) {
         .show();
 }
 
-fn refresh_all(app: &AppHandle) -> Value {
-    refresh_providers(app, true, true, false)
-}
-
-fn refresh_providers(app: &AppHandle, codex: bool, claude: bool, automatic: bool) -> Value {
-    let state = app.state::<RuntimeState>();
-    let _guard = state.refresh_guard.lock().expect("refresh lock");
-    if automatic && !activity_monitoring_enabled() {
-        return snapshot_value(app);
-    }
-    *state.refresh.lock().expect("refresh state lock") =
-        json!({"state":"running","completedAt":Value::Null,"errors":{}});
-    let directory = data_dir();
-    let history_dir = directory.join("history");
-    let codex_status = directory.join("status.json");
-    let claude_status = directory.join("claude-status.json");
-    // 이 앱에서 숨긴 공급자는 CLI를 아예 실행하지 않는다.
-    let codex = codex && !is_hidden("codex");
-    let claude = claude && !is_hidden("claude");
-    let codex_ready = codex && codex_cli_state() == CliState::Ready;
-    let claude_ready = claude && claude_cli_state() == CliState::Ready;
-    let (codex_result, claude_result) = std::thread::scope(|scope| {
-        let codex = codex_ready.then(|| {
-            scope.spawn(|| capture_codex(&codex_status, &history_dir, Duration::from_secs(20)))
-        });
-        let claude = claude_ready.then(|| {
-            scope.spawn(|| capture_claude(&claude_status, &history_dir, Duration::from_secs(60)))
-        });
-        (
-            codex.map(|thread| {
-                thread
-                    .join()
-                    .unwrap_or_else(|_| Err("Codex 수집 작업이 중단됐습니다.".into()))
-            }),
-            claude.map(|thread| {
-                thread
-                    .join()
-                    .unwrap_or_else(|_| Err("Claude 수집 작업이 중단됐습니다.".into()))
-            }),
-        )
-    });
-    let mut errors = Map::new();
-    if let Some(Err(error)) = codex_result {
-        errors.insert("codex".into(), Value::String(error));
-    }
-    if let Some(Err(error)) = claude_result {
-        errors.insert("claude".into(), Value::String(error));
-    }
-    if !codex_ready && !claude_ready {
-        let message = if is_hidden("codex") && is_hidden("claude") {
-            "표시할 도구를 모두 숨겼습니다. Setup에서 하나 이상 다시 표시하세요."
-        } else {
-            "사용량을 확인할 Codex 또는 Claude CLI가 필요합니다."
-        };
-        errors.insert("providers".into(), Value::String(message.into()));
-    }
-    let rows = usage::scan_token_usage();
-    let history = read_history(&history_dir, 30);
-    let report = build_analytics(&history, &rows, chrono::Utc::now().timestamp_millis());
-    let _ = write_json(&directory.join("analytics.json"), &report);
-    notify_alerts(app, &report);
-    *state.refresh.lock().expect("refresh state lock") = json!({
-        "state": if errors.is_empty() { "completed" } else { "partial" },
-        "completedAt": chrono::Utc::now().to_rfc3339(),
-        "errors": errors
-    });
-    if claude {
-        *state
-            .last_claude_collection_ms
-            .lock()
-            .expect("collection state lock") = chrono::Utc::now().timestamp_millis();
-    }
-    update_usage_tray(app);
-    snapshot_value(app)
-}
-
 fn start_activity_monitor(app: AppHandle) {
-    thread::spawn(move || {
-        let mut last_activity = usage::latest_claude_session_activity_ms();
-        let mut pending_activity = false;
-        let mut next_codex_check = None;
-        let mut next_claude_scan = Instant::now() + ACTIVITY_CHECK_INTERVAL;
-        loop {
-            let wake = next_codex_check.map_or(next_claude_scan, |deadline: Instant| {
-                deadline.min(next_claude_scan)
-            });
-            thread::sleep(wake.saturating_duration_since(Instant::now()));
-            let now = Instant::now();
-            let scan_due = now >= next_claude_scan;
-            if scan_due {
-                next_claude_scan = now + ACTIVITY_CHECK_INTERVAL;
-            }
-            if !activity_monitoring_enabled() {
-                pending_activity = false;
-                next_codex_check = None;
-                continue;
-            }
-
-            // Schedule from the start of the attempt, including failed attempts.
-            // An idle session, wall-clock changes or an unchanged percentage cannot block it.
-            let codex_due = codex_refresh_due(next_codex_check, now);
-            if codex_due {
-                next_codex_check = Some(now + CODEX_REFRESH_INTERVAL);
-            }
-            let codex = codex_due && !is_hidden("codex") && codex_cli_state() == CliState::Ready;
-
-            let mut claude = false;
-            if scan_due && !is_hidden("claude") {
-                let current_activity = usage::latest_claude_session_activity_ms();
-                let changed = has_new_activity(last_activity, current_activity);
-                last_activity = current_activity.or(last_activity);
-                let last_collection = *app
-                    .state::<RuntimeState>()
-                    .last_claude_collection_ms
-                    .lock()
-                    .expect("collection state lock");
-                (pending_activity, claude) = automatic_refresh_decision(
-                    pending_activity,
-                    changed,
-                    claude_refresh_cooldown_elapsed(
-                        last_collection,
-                        chrono::Utc::now().timestamp_millis(),
-                    ),
-                );
-            }
-            if codex || claude {
-                refresh_providers(&app, codex, claude, true);
-            }
-        }
-    });
+    monitor::start(app);
 }
 
 #[tauri::command]
-fn snapshot(app: AppHandle) -> Value {
-    snapshot_value(&app)
+async fn snapshot(app: AppHandle) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || snapshot_value(&app))
+        .await
+        .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
 async fn refresh_snapshot(app: AppHandle) -> Result<Value, String> {
-    tauri::async_runtime::spawn_blocking(move || refresh_all(&app))
-        .await
-        .map_err(|error| error.to_string())
+    tauri::async_runtime::spawn_blocking(move || {
+        monitor::refresh(&app)?;
+        Ok(snapshot_value(&app))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+fn require_window(window: &WebviewWindow, allowed: &[&str]) -> Result<(), String> {
+    if !allowed.contains(&window.label()) {
+        return Err("이 창에서는 사용할 수 없는 명령입니다.".into());
+    }
+    Ok(())
 }
 
 #[tauri::command]
-async fn setup_snapshot(app: AppHandle) -> Result<Value, String> {
+async fn setup_snapshot(window: WebviewWindow, app: AppHandle) -> Result<Value, String> {
+    require_window(&window, &["setup"])?;
     tauri::async_runtime::spawn_blocking(move || setup_snapshot_value(&app))
         .await
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
-async fn refresh_setup_snapshot(app: AppHandle) -> Result<Value, String> {
+async fn refresh_setup_snapshot(window: WebviewWindow, app: AppHandle) -> Result<Value, String> {
+    require_window(&window, &["setup"])?;
     tauri::async_runtime::spawn_blocking(move || {
-        refresh_all(&app);
+        monitor::refresh(&app)?;
         setup_snapshot_value(&app)
     })
     .await
-    .map_err(|error| error.to_string())
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
-fn complete_onboarding(skipped: bool) -> Result<Value, String> {
+fn complete_onboarding(window: WebviewWindow, skipped: bool) -> Result<Value, String> {
+    require_window(&window, &["setup"])?;
     let value = json!({
         "schemaVersion": 1,
         "completed": true,
         "skipped": skipped,
-        "completedAt": chrono::Utc::now().to_rfc3339(),
+        "completedAt": crate::datetime::iso(time::OffsetDateTime::now_utc()),
     });
     write_json(&data_dir().join("onboarding.json"), &value)?;
     Ok(value)
 }
 
 #[tauri::command]
-fn set_activity_monitoring(enabled: bool) -> Result<Value, String> {
+fn set_activity_monitoring(
+    window: WebviewWindow,
+    app: AppHandle,
+    enabled: bool,
+) -> Result<Value, String> {
+    require_window(&window, &["setup", "compact"])?;
     let value = json!({
         "schemaVersion": 1,
         "enabled": enabled,
         "mode": "codex_periodic_claude_activity",
-        "updatedAt": chrono::Utc::now().to_rfc3339(),
+        "codexIntervalMs": CODEX_REFRESH_INTERVAL.as_millis() as u64,
+        "updatedAt": crate::datetime::iso(time::OffsetDateTime::now_utc()),
     });
     write_json(&data_dir().join("monitoring.json"), &value)?;
+    monitor::send(&app, monitor::Request::Preferences);
+    let _ = app.emit("usage-preferences-changed", ());
     Ok(monitoring_snapshot())
 }
 
@@ -826,9 +706,11 @@ async fn check_and_present_update(
 
 #[tauri::command]
 async fn check_for_update(
+    window: WebviewWindow,
     app: AppHandle,
     manual: bool,
 ) -> Result<update::UpdateCheckResult, String> {
+    require_window(&window, &["setup"])?;
     check_and_present_update(app, manual).await
 }
 
@@ -838,16 +720,23 @@ fn get_update_state(app: AppHandle) -> update::UpdateViewState {
 }
 
 #[tauri::command]
-fn postpone_update(app: AppHandle, version: String) -> Result<update::UpdateViewState, String> {
+fn postpone_update(
+    window: WebviewWindow,
+    app: AppHandle,
+    version: String,
+) -> Result<update::UpdateViewState, String> {
+    require_window(&window, &["update"])?;
     update::postpone_update(&app, &version)
 }
 
 #[tauri::command]
 async fn install_update(
+    window: WebviewWindow,
     app: AppHandle,
     expected_version: String,
     on_progress: Channel<update::UpdateProgress>,
 ) -> Result<update::UpdateInstallResult, String> {
+    require_window(&window, &["update"])?;
     update::install_update(app, expected_version, on_progress).await
 }
 
@@ -1039,90 +928,134 @@ async fn show_window(app: AppHandle, label: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn install_claude_hook(force: bool) -> Result<Value, String> {
+fn install_claude_hook(window: WebviewWindow) -> Result<Value, String> {
+    require_window(&window, &["setup"])?;
     let executable = std::env::current_exe().map_err(|error| error.to_string())?;
-    hook::install_hook(&executable, force)
+    if hidden_providers().iter().any(|p| p == "claude") {
+        return Err("숨긴 도구의 설정은 변경하지 않습니다.".into());
+    }
+    hook::install_hook(&executable)
 }
 
 #[tauri::command]
-fn open_login_terminal(provider: String) -> Result<Value, String> {
-    let (executable, arguments, display_command) = match provider.as_str() {
-        "codex" => (
-            resolve_codex_command().ok_or_else(|| {
-                if codex_cli_state() == CliState::DesktopBundleOnly {
-                    "Codex 데스크톱 앱의 보호된 실행 파일만 감지됐습니다. 독립 실행 Codex CLI를 설치하세요."
-                        .to_string()
-                } else {
-                    "Codex CLI를 찾을 수 없습니다. 공식 설치 안내에서 CLI를 먼저 설치하세요."
-                        .to_string()
-                }
-            })?,
-            &["login"][..],
-            "codex login",
-        ),
-        "claude" => (
-            resolve_claude_command().ok_or_else(|| {
-                "Claude Code를 찾을 수 없습니다. 공식 설치 안내에서 CLI를 먼저 설치하세요."
-                    .to_string()
-            })?,
-            &["auth", "login"][..],
-            "claude auth login",
-        ),
-        _ => return Err("지원하지 않는 로그인 제공자입니다.".to_string()),
+fn open_login_terminal(window: WebviewWindow, provider: String) -> Result<Value, String> {
+    require_window(&window, &["setup"])?;
+    let (executable, arguments) = match provider.as_str() {
+        "codex" => (resolve_codex_command(), &["login"][..]),
+        "claude" => (resolve_claude_command(), &["auth", "login"][..]),
+        _ => return Err("지원하지 않는 로그인 제공자입니다.".into()),
     };
-    let quoted_path = executable.to_string_lossy().replace('\'', "''");
-    let command = format!("& '{quoted_path}' {}", arguments.join(" "));
-    Command::new("powershell.exe")
-        .args(["-NoLogo", "-NoProfile", "-NoExit", "-Command", &command])
+    let executable =
+        executable.ok_or("승인한 실행 파일을 확인할 수 없습니다. 설정에서 다시 지정해 주세요.")?;
+    let mut command = collector::executable_command(&executable);
+    command.args(arguments);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0000_0010); // CREATE_NEW_CONSOLE
+    }
+    command
         .spawn()
-        .map(|_| json!({"status":"opened","command":display_command}))
+        .map(|_| json!({ "status": "opened" }))
         .map_err(|error| error.to_string())
 }
 
-#[tauri::command]
-fn open_install_terminal(provider: String) -> Result<Value, String> {
-    let (script, display_command) = match provider.as_str() {
-        "codex" => (
-            "irm https://chatgpt.com/codex/install.ps1 | iex",
-            "OpenAI Codex CLI 공식 설치 프로그램",
-        ),
-        "claude" => (
-            "irm https://claude.ai/install.ps1 | iex",
-            "Anthropic Claude Code 공식 설치 프로그램",
-        ),
-        _ => return Err("지원하지 않는 CLI 제공자입니다.".to_string()),
+#[cfg(windows)]
+fn confirm_cli_approval(provider: &str, path: &std::path::Path) -> Result<(), String> {
+    use windows::{
+        Win32::UI::WindowsAndMessaging::{
+            IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO, MessageBoxW,
+        },
+        core::{PCWSTR, w},
     };
-    Command::new("powershell.exe")
-        .args([
-            "-NoLogo",
-            "-NoProfile",
-            "-NoExit",
-            "-ExecutionPolicy",
-            "ByPass",
-            "-Command",
-            script,
-        ])
-        .spawn()
-        .map(|_| json!({"status":"opened","command":display_command}))
-        .map_err(|error| error.to_string())
+    let cli = inspect_trusted_cli(provider, path)?;
+    let message = format!(
+        "사용량 확인과 로그인에 이 프로그램을 실행합니다.\n공식 경로에서 설치한 파일인지 먼저 확인해 주세요.\n\n{}\n\nSHA-256: {}\n\n이 파일만 승인할까요?",
+        cli.path().display(),
+        cli.sha256()
+    );
+    let message: Vec<_> = message.encode_utf16().chain([0]).collect();
+    let accepted = unsafe {
+        MessageBoxW(
+            None,
+            PCWSTR(message.as_ptr()),
+            w!("사용량 모니터 · 실행 파일 확인"),
+            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+        )
+    };
+    if accepted != IDYES {
+        return Err("실행 파일 승인을 취소했습니다.".into());
+    }
+    save_cli_approval(provider, &cli)
+}
+
+#[cfg(not(windows))]
+fn confirm_cli_approval(_provider: &str, _path: &std::path::Path) -> Result<(), String> {
+    Err("실행 파일 승인은 Windows에서만 지원합니다.".into())
 }
 
 #[tauri::command]
-fn open_official_guide(provider: String) -> Result<(), String> {
+async fn approve_trusted_cli(
+    window: WebviewWindow,
+    provider: String,
+    path: String,
+) -> Result<(), String> {
+    if window.label() != "setup" {
+        return Err("설정 화면에서만 실행 파일을 승인할 수 있습니다.".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        confirm_cli_approval(&provider, std::path::Path::new(path.trim()))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+fn open_official_guide(window: WebviewWindow, provider: String) -> Result<(), String> {
+    require_window(&window, &["setup"])?;
     let url = match provider.as_str() {
         "codex" => "https://learn.chatgpt.com/docs/codex/cli",
         "claude" => "https://code.claude.com/docs/en/setup",
         _ => return Err("지원하지 않는 설치 안내 제공자입니다.".to_string()),
     };
-    Command::new("explorer.exe")
-        .arg(url)
-        .spawn()
-        .map(|_| ())
-        .map_err(|error| error.to_string())
+    open_https_guide(url)
+}
+
+#[cfg(windows)]
+fn open_https_guide(url: &str) -> Result<(), String> {
+    use windows::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+    use windows::core::{PCWSTR, w};
+
+    let url = url
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect::<Vec<_>>();
+    // The caller supplies a fixed HTTPS URL; there is no executable name lookup.
+    let result = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            PCWSTR(url.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if result.0 as isize > 32 {
+        Ok(())
+    } else {
+        Err("Could not open the official guide.".into())
+    }
+}
+
+#[cfg(not(windows))]
+fn open_https_guide(_url: &str) -> Result<(), String> {
+    Err("Opening the official guide is supported only on Windows.".into())
 }
 
 #[tauri::command]
-fn set_launch_at_login(enabled: bool) -> Result<bool, String> {
+fn set_launch_at_login(window: WebviewWindow, enabled: bool) -> Result<bool, String> {
+    require_window(&window, &["setup"])?;
     update_launch_at_login(enabled)?;
     Ok(launch_at_login())
 }
@@ -1130,18 +1063,26 @@ fn set_launch_at_login(enabled: bool) -> Result<bool, String> {
 /// 이 앱의 표시에서만 공급자를 빼거나 되돌린다. CLI 로그아웃은 하지 않는다.
 #[tauri::command]
 fn set_provider_hidden(
+    window: WebviewWindow,
     app: AppHandle,
     provider: String,
     hidden: bool,
 ) -> Result<Vec<String>, String> {
+    require_window(&window, &["setup", "compact"])?;
     let result = update_hidden_provider(&provider, hidden)?;
+    monitor::send(&app, monitor::Request::Preferences);
     update_usage_tray(&app);
     let _ = app.emit("usage-preferences-changed", ());
     Ok(result)
 }
 
 #[tauri::command]
-fn set_taskbar_provider(app: AppHandle, provider: String) -> Result<String, String> {
+fn set_taskbar_provider(
+    window: WebviewWindow,
+    app: AppHandle,
+    provider: String,
+) -> Result<String, String> {
+    require_window(&window, &["setup"])?;
     if provider != "codex" && provider != "claude" {
         return Err(format!("알 수 없는 공급자입니다: {provider}"));
     }
@@ -1218,15 +1159,6 @@ fn taskbar_usage() -> Value {
     #[cfg(not(windows))]
     let light = true;
     json!({"providers": usages, "light": light})
-}
-
-fn start_usage_tray_monitor(app: AppHandle) {
-    thread::spawn(move || {
-        loop {
-            update_usage_tray(&app);
-            thread::sleep(Duration::from_secs(30));
-        }
-    });
 }
 
 fn build_tray(app: &tauri::App) -> tauri::Result<()> {
@@ -1310,7 +1242,7 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             build_tray(app)?;
-            start_usage_tray_monitor(app.handle().clone());
+            update_usage_tray(app.handle());
             taskbar_widget::start(app.handle().clone());
             start_activity_monitor(app.handle().clone());
             start_update_monitor(app.handle().clone());
@@ -1325,6 +1257,11 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            if matches!(window.label(), "compact" | "insights" | "details")
+                && let tauri::WindowEvent::Focused(focused) = event
+            {
+                monitor::send(window.app_handle(), monitor::Request::Focus(*focused));
+            }
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
                 if window.label() == "update" {
@@ -1355,7 +1292,7 @@ pub fn run() {
             install_update,
             install_claude_hook,
             open_login_terminal,
-            open_install_terminal,
+            approve_trusted_cli,
             open_official_guide,
             set_launch_at_login,
             set_provider_hidden,
@@ -1397,45 +1334,6 @@ mod tests {
                 min_height: 176.0,
             }
         );
-    }
-
-    #[test]
-    fn codex_periodic_refresh_does_not_require_session_activity() {
-        let now = Instant::now();
-        assert!(codex_refresh_due(None, now));
-        assert_eq!(CODEX_REFRESH_INTERVAL, Duration::from_secs(180));
-        let next = now + CODEX_REFRESH_INTERVAL;
-        assert!(!codex_refresh_due(
-            Some(next),
-            now + Duration::from_secs(179)
-        ));
-        assert!(codex_refresh_due(Some(next), next));
-        assert!(codex_refresh_due(Some(next), next + Duration::from_secs(1)));
-    }
-
-    #[test]
-    fn activity_monitor_requires_a_new_or_changed_session_file() {
-        assert!(!has_new_activity(None, None));
-        assert!(has_new_activity(None, Some(10)));
-        assert!(!has_new_activity(Some(10), Some(10)));
-        assert!(has_new_activity(Some(10), Some(11)));
-    }
-
-    #[test]
-    fn automatic_collection_respects_the_cooldown() {
-        assert!(!claude_refresh_cooldown_elapsed(
-            1_000,
-            1_000 + CLAUDE_REFRESH_COOLDOWN_MS - 1
-        ));
-        assert!(claude_refresh_cooldown_elapsed(
-            1_000,
-            1_000 + CLAUDE_REFRESH_COOLDOWN_MS
-        ));
-        assert_eq!(
-            automatic_refresh_decision(false, true, false),
-            (true, false)
-        );
-        assert_eq!(automatic_refresh_decision(true, false, true), (false, true));
     }
 
     #[test]

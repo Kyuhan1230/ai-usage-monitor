@@ -48,6 +48,7 @@ const ids = [
   "claude-seven-day-rate",
   "claude-reset",
   "claude-stamp",
+  "auto-refresh",
   "always-on-top",
   "opacity",
   "minimize",
@@ -173,7 +174,35 @@ function renderAuthNotice(snapshot, provider) {
   }
 }
 
+let savingAuto = false;
+let opacityTimer = null;
+
+function renderState(snapshot, provider) {
+  const state = snapshot[provider];
+  const label = el[`${provider}-state`];
+  const running = snapshot.refresh?.running?.includes(provider);
+  const failed = Boolean(snapshot.refresh?.errors?.[provider]);
+  const text = stateText({
+    connected: state.connected,
+    ageMs: state.ageMs,
+    staleText: "오래됨",
+    captureState: state.status?.capture?.state,
+    freshnessMs: snapshot.capture[`${provider}FreshnessMs`],
+  });
+  label.dataset.state = running ? "running" : failed ? "failed" : text === "최신" ? "live" : "idle";
+  const approval = snapshot.refresh?.errors?.[provider] === "cli_approval_required";
+  label.textContent = running ? "갱신 중" : approval ? "설정에서 파일 확인" : failed ? "갱신 실패" : text;
+}
+
 function render(snapshot) {
+  if (el["provider-visibility-message"].dataset.transient === "true") {
+    el["provider-visibility-message"].textContent = "";
+    delete el["provider-visibility-message"].dataset.transient;
+  }
+  if (!savingAuto) {
+    el["auto-refresh"].checked = Boolean(snapshot.monitoring?.enabled);
+    el["auto-refresh"].disabled = false;
+  }
   const providers = activeProviders(snapshot);
   const hidden = Array.isArray(snapshot.hiddenProviders) ? snapshot.hiddenProviders : [];
   for (const provider of ["codex", "claude"]) {
@@ -190,10 +219,11 @@ function render(snapshot) {
   el.meters.hidden = !providers.length;
   el["no-provider"].hidden = providers.length > 0;
   const allHidden = hidden.includes("codex") && hidden.includes("claude");
-  el["no-provider-title"].textContent = allHidden ? "표시할 도구가 없습니다." : "연결된 도구가 없습니다.";
+  const loading = !allHidden && snapshot.refresh?.state === "running";
+  el["no-provider-title"].textContent = loading ? "사용량 확인 중" : allHidden ? "표시할 도구가 없습니다." : "연결된 도구가 없습니다.";
   el["no-provider-detail"].textContent = allHidden
     ? "위에서 표시할 도구를 선택하세요."
-    : "Setup에서 Codex 또는 Claude Code에 로그인한 뒤 사용량을 확인하세요.";
+    : loading ? "확인한 도구부터 표시합니다." : "Setup에서 Codex 또는 Claude Code에 로그인한 뒤 사용량을 확인하세요.";
   // 열 수는 표시 대상 공급자 수에서 파생한다. 한쪽이 빈 2열 그리드를 남기지 않는다.
   el.meters.dataset.providerCount = String(providers.length);
 
@@ -217,15 +247,7 @@ function render(snapshot) {
     renderLimitBar("codex-weekly", codexWeekly);
     renderLimitRate("codex-five-hour-rate", codexAnalytics.five_hour, stale.has("codex"));
     renderLimitRate("codex-weekly-rate", codexAnalytics.weekly, stale.has("codex"));
-    el["codex-state"].textContent = stateText({
-      connected: snapshot.codex.connected,
-      ageMs: snapshot.codex.ageMs,
-      staleText: "지연",
-      captureState: snapshot.codex.status && snapshot.codex.status.capture
-        ? snapshot.codex.status.capture.state
-        : null,
-      freshnessMs: snapshot.capture.codexFreshnessMs,
-    });
+    renderState(snapshot, "codex");
     el["codex-reset"].textContent = resetText(codexLimit);
     el["codex-stamp"].textContent = ageText(snapshot.codex.ageMs);
     renderProviderDecision("codex", analytics, stale);
@@ -236,50 +258,40 @@ function render(snapshot) {
     renderLimitBar("claude-seven-day", claudeSevenDay);
     renderLimitRate("claude-five-hour-rate", claudeAnalytics.five_hour, stale.has("claude"));
     renderLimitRate("claude-seven-day-rate", claudeAnalytics.seven_day, stale.has("claude"));
-    el["claude-state"].textContent = stateText({
-      connected: snapshot.claude.connected,
-      ageMs: snapshot.claude.ageMs,
-      staleText: "오래됨",
-      captureState: snapshot.claude.status && snapshot.claude.status.capture
-        ? snapshot.claude.status.capture.state
-        : null,
-      freshnessMs: snapshot.capture.claudeFreshnessMs,
-    });
+    renderState(snapshot, "claude");
     el["claude-reset"].textContent = firstResetText(claudeLimit, claudeSevenDay, claudeFiveHour);
     el["claude-stamp"].textContent = ageText(snapshot.claude.ageMs);
     renderProviderDecision("claude", analytics, stale);
   }
   el["always-on-top"].checked = Boolean(snapshot.window.alwaysOnTop);
-  el.opacity.value = Math.round((snapshot.window.opacity || 0.96) * 100);
+  if (!opacityTimer) el.opacity.value = Math.round((snapshot.window.opacity || 0.96) * 100);
 }
 
-async function refresh(force = false) {
-  if (!force) {
-    render(await window.usageApp.snapshot());
-    return;
-  }
+const refresh = window.usageApp.watchUsage(render, {
+  button: el.refresh,
+  interval: 30000,
+  onError() {
+    el["provider-visibility-message"].dataset.transient = "true";
+    el["provider-visibility-message"].textContent = "사용량을 갱신하지 못했습니다.";
+  },
+});
 
-  el.refresh.disabled = true;
-  let progressPending = false;
-  const progressTimer = setInterval(async () => {
-    if (progressPending) {
-      return;
-    }
-    progressPending = true;
-    try {
-      render(await window.usageApp.snapshot());
-    } finally {
-      progressPending = false;
-    }
-  }, 1000);
-
+el["auto-refresh"].addEventListener("change", async () => {
+  const input = el["auto-refresh"];
+  const enabled = input.checked;
+  savingAuto = true;
+  input.disabled = true;
+  el["provider-visibility-message"].textContent = "";
   try {
-    render(await window.usageApp.refreshSnapshot());
+    input.checked = (await window.usageApp.setActivityMonitoring(enabled)).enabled;
+  } catch (_error) {
+    input.checked = !enabled;
+    el["provider-visibility-message"].textContent = "자동 갱신 설정을 저장하지 못했습니다.";
   } finally {
-    clearInterval(progressTimer);
-    el.refresh.disabled = false;
+    savingAuto = false;
+    input.disabled = false;
   }
-}
+});
 
 for (const provider of ["codex", "claude"]) {
   el[`show-${provider}`].addEventListener("change", async () => {
@@ -295,13 +307,7 @@ for (const provider of ["codex", "claude"]) {
     } finally {
       el["show-codex"].disabled = false;
       el["show-claude"].disabled = false;
-      try {
-        await refresh();
-      } catch (_error) {
-        if (!el["provider-visibility-message"].textContent) {
-          el["provider-visibility-message"].textContent = "표시 상태를 새로고침하지 못했습니다.";
-        }
-      }
+      await refresh();
     }
   });
 }
@@ -310,11 +316,14 @@ el["always-on-top"].addEventListener("change", async () => {
   render(await window.usageApp.setAlwaysOnTop(el["always-on-top"].checked));
 });
 
-let opacityTimer = null;
 el.opacity.addEventListener("input", () => {
   clearTimeout(opacityTimer);
-  opacityTimer = setTimeout(async () => {
-    render(await window.usageApp.setOpacity(Number(el.opacity.value) / 100));
+  const timer = opacityTimer = setTimeout(async () => {
+    try {
+      await window.usageApp.setOpacity(Number(el.opacity.value) / 100);
+    } finally {
+      if (opacityTimer === timer) opacityTimer = null;
+    }
   }, 120);
 });
 
@@ -327,7 +336,6 @@ el["resize-grip"].addEventListener("pointerdown", (event) => {
   event.preventDefault();
   window.usageApp.startResize().catch(() => {});
 });
-el.refresh.addEventListener("click", () => refresh(true));
 el["open-setup"].addEventListener("click", () => window.usageApp.openSetup());
 // 경고를 봤을 때 바로 조치할 수 있어야 한다. 로그인은 Setup에서만 실행한다.
 el["codex-auth-notice-action"].addEventListener("click", () => window.usageApp.openSetup());
@@ -344,6 +352,3 @@ for (const provider of ["codex", "claude"]) {
     }
   });
 }
-refresh();
-window.usageApp.onPreferencesChanged(() => refresh()).catch(() => {});
-setInterval(refresh, 10000);

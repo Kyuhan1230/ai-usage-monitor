@@ -1,0 +1,117 @@
+//! Windows only signals that a tree changed. Paths always come from our own
+//! session enumeration. Periodic reconciliation covers missed events and missing roots.
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+const RECONCILE: Duration = Duration::from_secs(60);
+
+#[derive(Default)]
+pub struct Watch {
+    last_check: Option<Instant>,
+    #[cfg(windows)]
+    changes: Option<native::Changes>,
+}
+
+impl Watch {
+    pub fn due(&mut self, root: &Path) -> bool {
+        let reconcile = self
+            .last_check
+            .is_none_or(|last| last.elapsed() >= RECONCILE);
+        #[cfg(windows)]
+        if reconcile {
+            self.changes = native::Changes::open(root);
+        } else if let Some(changes) = &self.changes {
+            match changes.poll() {
+                Some(changed) => return changed,
+                None => self.changes = None,
+            }
+        } else if root.is_dir() {
+            self.changes = native::Changes::open(root);
+            if self.changes.is_some() {
+                return true;
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = root;
+        if reconcile {
+            self.last_check = Some(Instant::now());
+        }
+        reconcile
+    }
+}
+
+#[cfg(windows)]
+mod native {
+    use std::path::Path;
+    use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows::Win32::Storage::FileSystem::{
+        FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
+        FindCloseChangeNotification, FindFirstChangeNotificationW, FindNextChangeNotification,
+    };
+    use windows::Win32::System::Threading::WaitForSingleObject;
+    use windows::core::HSTRING;
+
+    pub struct Changes(HANDLE);
+    impl Changes {
+        pub fn open(root: &Path) -> Option<Self> {
+            use std::os::windows::fs::MetadataExt;
+            let metadata = std::fs::symlink_metadata(root).ok()?;
+            if !metadata.is_dir() || metadata.file_attributes() & 0x400 != 0 {
+                return None;
+            }
+            let path = HSTRING::from(root.as_os_str());
+            // SAFETY: path is NUL-terminated, and this thread owns the returned handle until Drop.
+            unsafe {
+                FindFirstChangeNotificationW(
+                    &path,
+                    true,
+                    FILE_NOTIFY_CHANGE_FILE_NAME
+                        | FILE_NOTIFY_CHANGE_LAST_WRITE
+                        | FILE_NOTIFY_CHANGE_SIZE,
+                )
+                .ok()
+                .map(Self)
+            }
+        }
+
+        pub fn poll(&self) -> Option<bool> {
+            // SAFETY: the borrow keeps the handle alive for both calls.
+            unsafe {
+                match WaitForSingleObject(self.0, 0) {
+                    WAIT_OBJECT_0 => FindNextChangeNotification(self.0).ok().map(|_| true),
+                    WAIT_TIMEOUT => Some(false),
+                    _ => None,
+                }
+            }
+        }
+    }
+    impl Drop for Changes {
+        fn drop(&mut self) {
+            // SAFETY: this handle came from FindFirstChangeNotificationW and has one owner.
+            let _ = unsafe { FindCloseChangeNotification(self.0) };
+        }
+    }
+}
+
+#[cfg(all(windows, test))]
+mod tests {
+    use super::*;
+    #[test]
+    fn creation_and_append_signal_without_waiting_for_reconciliation() {
+        let dir = std::env::temp_dir().join(format!("usage-watch-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let mut watch = Watch::default();
+        assert!(watch.due(&dir));
+        assert!(!watch.due(&dir));
+        for value in ["{}", "{}\n{}\n"] {
+            std::fs::write(dir.join("session.jsonl"), value).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !watch.due(&dir) {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        drop(watch);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

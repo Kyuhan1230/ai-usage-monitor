@@ -17,7 +17,72 @@ function openInsights(provider = null) {
   return invoke("show_window", { label: "insights" });
 }
 
+// Events are invalidations only. Read the local snapshot once for a burst of events,
+// and discard any response superseded while the IPC call was in flight.
+function watchUsage(render, { button, onError, interval = 0, initial = true } = {}) {
+  let pending = null;
+  let dirty = false;
+  let collecting = false;
+  const label = button?.textContent;
+  function busy(running) {
+    if (!button) return;
+    button.disabled = running;
+    button.setAttribute("aria-busy", String(running));
+    button.textContent = running ? "갱신 중" : label;
+  }
+  function read() {
+    dirty = true;
+    if (pending) return pending;
+    pending = (async () => {
+      try {
+        while (dirty) {
+          dirty = false;
+          try {
+            const snapshot = await window.usageApp.snapshot();
+            if (!dirty) {
+              busy(collecting || snapshot.refresh?.state === "running");
+              render(snapshot);
+            }
+          } catch (_error) {
+            if (!dirty) {
+              busy(collecting);
+              onError?.();
+            }
+          }
+        }
+      } finally {
+        pending = null;
+      }
+    })();
+    return pending;
+  }
+  function visibleRead() {
+    if (!document.hidden) return read();
+  }
+  const events = ["usage-preferences-changed", "usage-changed"];
+  Promise.allSettled(events.map((event) => window.__TAURI__.event.listen(event, visibleRead)))
+    .then(() => { if (initial) read(); });
+  window.addEventListener("focus", visibleRead);
+  document.addEventListener("visibilitychange", visibleRead);
+  if (interval) setInterval(visibleRead, interval);
+  button?.addEventListener("click", async () => {
+    if (button.disabled || collecting) return;
+    collecting = true;
+    busy(true);
+    try {
+      await window.usageApp.refreshSnapshot();
+    } catch (_error) {
+      onError?.();
+    } finally {
+      collecting = false;
+      await read();
+    }
+  });
+  return read;
+}
+
 window.usageApp = {
+  watchUsage,
   snapshot: () => invoke("snapshot"),
   refreshSnapshot: () => invoke("refresh_snapshot"),
   setupSnapshot: () => invoke("setup_snapshot"),
@@ -39,15 +104,14 @@ window.usageApp = {
     channel.onmessage = onProgress;
     return invoke("install_update", { expectedVersion, onProgress: channel });
   },
-  ensureClaudeHook: () => invoke("install_claude_hook", { force: false }),
+  ensureClaudeHook: () => invoke("install_claude_hook"),
   openCodexLogin: () => invoke("open_login_terminal", { provider: "codex" }),
   openClaudeAuth: () => invoke("open_login_terminal", { provider: "claude" }),
-  installProvider: (provider) => invoke("open_install_terminal", { provider }),
+  approveTrustedCli: (provider, path) => invoke("approve_trusted_cli", { provider, path }),
   openOfficialGuide: (provider) => invoke("open_official_guide", { provider }),
   completeOnboarding: (skipped) => invoke("complete_onboarding", { skipped }),
   setActivityMonitoring: (enabled) => invoke("set_activity_monitoring", { enabled }),
   setLaunchAtLogin: (enabled) => invoke("set_launch_at_login", { enabled }),
   setProviderHidden: (provider, hidden) => invoke("set_provider_hidden", { provider, hidden }),
   setTaskbarProvider: (provider) => invoke("set_taskbar_provider", { provider }),
-  onPreferencesChanged: (callback) => window.__TAURI__.event.listen("usage-preferences-changed", callback),
 };
