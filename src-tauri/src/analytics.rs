@@ -1,9 +1,9 @@
 use crate::usage::UsageRow;
-use chrono::{Datelike, FixedOffset, TimeZone, Utc};
 use regex::Regex;
 use serde_json::{Value, json};
 use std::cmp::Ordering;
 use std::collections::HashSet;
+use std::sync::LazyLock;
 
 const HOUR_MS: i64 = 60 * 60 * 1000;
 const DAY_MS: i64 = 24 * HOUR_MS;
@@ -206,15 +206,9 @@ fn row_cost(row: &UsageRow, price: Price) -> f64 {
 }
 
 fn local_date(now_ms: i64, day_offset: i64) -> String {
-    let offset = FixedOffset::east_opt(9 * 60 * 60).expect("valid KST offset");
-    let timestamp = Utc
-        .timestamp_millis_opt(now_ms + day_offset * DAY_MS)
-        .single()
-        .unwrap_or_else(Utc::now);
-    timestamp
-        .with_timezone(&offset)
-        .format("%Y-%m-%d")
-        .to_string()
+    crate::datetime::from_millis(now_ms.saturating_add(day_offset.saturating_mul(DAY_MS)))
+        .and_then(|t| t.checked_to_offset(crate::datetime::KST))
+        .map_or_else(|| "unknown".to_string(), |t| t.date().to_string())
 }
 
 fn usage_total(rows: &[UsageRow], provider: Option<&str>, dates: &HashSet<String>) -> u64 {
@@ -223,7 +217,7 @@ fn usage_total(rows: &[UsageRow], provider: Option<&str>, dates: &HashSet<String
             provider.is_none_or(|value| row.provider == value) && dates.contains(&row.date)
         })
         .map(|row| row.total_tokens)
-        .sum()
+        .fold(0, u64::saturating_add)
 }
 
 fn delta_percent(current: u64, previous: u64) -> Value {
@@ -287,10 +281,9 @@ fn samples(history: &[Value], provider: &str, kind: &str) -> Vec<Sample> {
         .iter()
         .filter(|status| provider_from_status(status) == Some(provider))
         .filter_map(|status| {
-            let captured_ms =
-                chrono::DateTime::parse_from_rfc3339(status.get("captured_at")?.as_str()?)
-                    .ok()?
-                    .timestamp_millis();
+            let captured_ms = crate::datetime::millis(crate::datetime::parse(
+                status.get("captured_at")?.as_str()?,
+            )?);
             let limit = status
                 .get("limits")?
                 .as_array()?
@@ -358,40 +351,40 @@ fn reset_at(limit: &Value, now_ms: i64) -> Option<i64> {
         .and_then(Value::as_i64)
         .filter(|value| *value > 0)
     {
-        return Some(epoch * 1000);
+        return epoch.checked_mul(1000);
     }
     let text = limit.get("reset_text").and_then(Value::as_str)?;
-    let pattern = Regex::new(r"(?i)resets?\s+(\d{1,2})/(\d{1,2})\s+(\d{1,2}):(\d{2})").ok()?;
-    let captures = pattern.captures(text)?;
-    let offset = FixedOffset::east_opt(9 * 60 * 60)?;
-    let now = Utc
-        .timestamp_millis_opt(now_ms)
-        .single()?
-        .with_timezone(&offset);
-    let mut year = now.year();
-    let month = captures.get(1)?.as_str().parse().ok()?;
+    static PATTERN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)resets?\s+(\d{1,2})/(\d{1,2})\s+(\d{1,2}):(\d{2})").unwrap()
+    });
+    let captures = PATTERN.captures(text)?;
+    let now = crate::datetime::from_millis(now_ms)?.checked_to_offset(crate::datetime::KST)?;
+    let month = time::Month::try_from(captures.get(1)?.as_str().parse::<u8>().ok()?).ok()?;
     let day = captures.get(2)?.as_str().parse().ok()?;
     let hour = captures.get(3)?.as_str().parse().ok()?;
     let minute = captures.get(4)?.as_str().parse().ok()?;
-    let mut candidate = offset
-        .with_ymd_and_hms(year, month, day, hour, minute, 0)
-        .single()?
-        .timestamp_millis();
-    if candidate < now_ms - DAY_MS {
-        year += 1;
-        candidate = offset
-            .with_ymd_and_hms(year, month, day, hour, minute, 0)
-            .single()?
-            .timestamp_millis();
+    let candidate = |year| {
+        let local = time::Date::from_calendar_date(year, month, day)
+            .ok()?
+            .with_hms(hour, minute, 0)
+            .ok()?;
+        Some(crate::datetime::millis(
+            local.assume_offset(crate::datetime::KST),
+        ))
+    };
+    let first = candidate(now.year())?;
+    if first < now_ms - DAY_MS {
+        candidate(now.year() + 1)
+    } else {
+        Some(first)
     }
-    Some(candidate)
 }
 
 fn iso(timestamp_ms: i64) -> String {
-    Utc.timestamp_millis_opt(timestamp_ms)
-        .single()
-        .unwrap_or_else(Utc::now)
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    crate::datetime::from_millis(timestamp_ms)
+        .and_then(|t| t.replace_nanosecond(0).ok())
+        .map(crate::datetime::iso)
+        .unwrap_or_default()
 }
 
 fn analyze_limit(values: &[Sample], now_ms: i64) -> Value {
@@ -411,8 +404,11 @@ fn analyze_limit(values: &[Sample], now_ms: i64) -> Value {
         .filter(|pair| pair[0].remaining > pair[1].remaining)
         .count();
     let rate = (elapsed_hours >= 1.0 / 12.0 && depleted > 0.0).then_some(depleted / elapsed_hours);
-    let exhaustion =
-        rate.map(|rate| latest.captured_ms + (latest.remaining / rate * HOUR_MS as f64) as i64);
+    let exhaustion = rate.map(|rate| {
+        latest
+            .captured_ms
+            .saturating_add((latest.remaining / rate * HOUR_MS as f64) as i64)
+    });
     let interval_rates = aggregated_rates(&cycle, forecast_window_ms(&latest.limit));
     let variability = rate.and_then(|center| {
         (interval_rates.len() >= 2).then(|| {
@@ -437,8 +433,12 @@ fn analyze_limit(values: &[Sample], now_ms: i64) -> Value {
         let fast_rate = center * (1.0 + spread);
         let slow_rate = (center * (1.0 - spread)).max(center * 0.1);
         Some((
-            latest.captured_ms + (latest.remaining / fast_rate * HOUR_MS as f64) as i64,
-            latest.captured_ms + (latest.remaining / slow_rate * HOUR_MS as f64) as i64,
+            latest
+                .captured_ms
+                .saturating_add((latest.remaining / fast_rate * HOUR_MS as f64) as i64),
+            latest
+                .captured_ms
+                .saturating_add((latest.remaining / slow_rate * HOUR_MS as f64) as i64),
         ))
     });
     let reset = reset_at(&latest.limit, now_ms);
@@ -558,7 +558,7 @@ fn provider_cost(rows: &[UsageRow], provider: &str, today: &str) -> Value {
     let total_tokens = provider_rows
         .iter()
         .map(|row| row.total_tokens)
-        .sum::<u64>();
+        .fold(0, u64::saturating_add);
     // 가격표에 없는 모델도 감속 안내의 기준이 되어야 하므로 토큰 기준 주력 모델을 따로 고른다.
     let mut heaviest: Option<(&str, u64)> = None;
     for row in &provider_rows {
@@ -580,7 +580,7 @@ fn provider_cost(rows: &[UsageRow], provider: &str, today: &str) -> Value {
         };
         let value = row_cost(row, price);
         cost += value;
-        priced_tokens += row.total_tokens;
+        priced_tokens = priced_tokens.saturating_add(row.total_tokens);
         if primary.is_none_or(|(_, current)| value > current) {
             primary = Some((row, value));
         }
@@ -1043,9 +1043,8 @@ mod tests {
 
     #[test]
     fn decision_metrics_are_built_together() {
-        let now_ms = chrono::DateTime::parse_from_rfc3339("2026-07-18T12:00:00Z")
-            .unwrap()
-            .timestamp_millis();
+        let now_ms =
+            crate::datetime::millis(crate::datetime::parse("2026-07-18T12:00:00Z").unwrap());
         let reset = (now_ms + 20 * HOUR_MS) / 1000;
         let mut history = [60, 55, 50, 45, 40]
             .iter()
@@ -1128,9 +1127,8 @@ mod tests {
 
     #[test]
     fn missing_forecast_inputs_are_unknown_instead_of_safe() {
-        let now_ms = chrono::DateTime::parse_from_rfc3339("2026-07-18T12:00:00Z")
-            .unwrap()
-            .timestamp_millis();
+        let now_ms =
+            crate::datetime::millis(crate::datetime::parse("2026-07-18T12:00:00Z").unwrap());
         let limit = analyze_limit(
             &[Sample {
                 captured_ms: now_ms,
@@ -1145,9 +1143,8 @@ mod tests {
 
     #[test]
     fn forecast_range_overlapping_reset_is_unknown() {
-        let now_ms = chrono::DateTime::parse_from_rfc3339("2026-07-18T12:00:00Z")
-            .unwrap()
-            .timestamp_millis();
+        let now_ms =
+            crate::datetime::millis(crate::datetime::parse("2026-07-18T12:00:00Z").unwrap());
         let reset = (now_ms + 8 * HOUR_MS) / 1000;
         let values = [60.0, 55.0, 50.0, 45.0, 40.0]
             .iter()
@@ -1165,9 +1162,8 @@ mod tests {
 
     #[test]
     fn frequent_unchanged_samples_do_not_force_low_confidence() {
-        let now_ms = chrono::DateTime::parse_from_rfc3339("2026-07-20T12:00:00Z")
-            .unwrap()
-            .timestamp_millis();
+        let now_ms =
+            crate::datetime::millis(crate::datetime::parse("2026-07-20T12:00:00Z").unwrap());
         let reset = (now_ms + 3 * DAY_MS) / 1000;
         let values = (0..=24)
             .map(|index| Sample {
@@ -1206,9 +1202,8 @@ mod tests {
 
     #[test]
     fn zero_remaining_is_exhausted_instead_of_nearly_depleted() {
-        let now_ms = chrono::DateTime::parse_from_rfc3339("2026-07-27T08:25:00Z")
-            .unwrap()
-            .timestamp_millis();
+        let now_ms =
+            crate::datetime::millis(crate::datetime::parse("2026-07-27T08:25:00Z").unwrap());
         let history = vec![json!({
             "source": "claude_statusline_hook",
             "captured_at": iso(now_ms),

@@ -12,10 +12,7 @@ const releaseWorkflow = fs.readFileSync(
   path.join(__dirname, "..", ".github", "workflows", "release.yml"),
   "utf8",
 );
-const e2eWorkflow = fs.readFileSync(
-  path.join(__dirname, "..", ".github", "workflows", "updater-e2e-release.yml"),
-  "utf8",
-);
+assert(!fs.existsSync(path.join(__dirname, "..", ".github", "workflows", "updater-e2e-release.yml")));
 const ciWorkflow = fs.readFileSync(
   path.join(__dirname, "..", ".github", "workflows", "ci.yml"),
   "utf8",
@@ -62,47 +59,32 @@ assert.strictEqual(
 );
 assert.match(releaseWorkflow, /Draft release hash mismatch/);
 assert.match(releaseWorkflow, /gh release download/);
-assert.match(releaseWorkflow, /verify:updater-signature/);
-assert.match(releaseWorkflow, /Remote updater manifest verification failed/);
-assert.match(releaseWorkflow, /Remote updater signature verification failed/);
 assert.match(releaseWorkflow, /Post-publish canary/);
-assert.match(e2eWorkflow, /workflow_dispatch:/);
-assert.match(e2eWorkflow, /PREPARE_SIGNED_E2E/);
-assert.match(e2eWorkflow, /DELETE_SIGNED_E2E/);
-assert.match(e2eWorkflow, /updater-e2e-\$\{\{ github\.run_id \}\}/);
-assert.match(e2eWorkflow, /--prerelease/);
-assert.match(e2eWorkflow, /--latest=false/);
-assert.match(e2eWorkflow, /refs\/heads\/main/);
-assert.doesNotMatch(e2eWorkflow, /if \('\$\{\{ github\.ref \}\}'/);
-assert.match(e2eWorkflow, /origin\/main tip/);
-assert.match(e2eWorkflow, /E2E_SEED_VERSION=\$baseVersion-e2e\.0/);
-assert.match(e2eWorkflow, /tauri signer generate/);
-assert.match(e2eWorkflow, /E2E_PUBLIC_KEY=\$publicKey/);
-assert.doesNotMatch(e2eWorkflow, /ToBase64String/);
-assert.doesNotMatch(e2eWorkflow, /secrets\.TAURI_SIGNING_PRIVATE_KEY/);
-assert.match(e2eWorkflow, /local\.codex-claude-usage\.e2e/);
-assert.strictEqual(
-  (e2eWorkflow.match(/mainBinaryName = 'codex-claude-usage-e2e'/g) || []).length,
-  2,
-);
-assert.match(e2eWorkflow, /--features updater-e2e/);
-assert.match(
-  fs.readFileSync(path.join(__dirname, "..", "src-tauri", "src", "storage.rs"), "utf8"),
-  /cfg\(feature = "updater-e2e"\)[\s\S]*codex-claude-usage-updater-e2e/,
-);
-assert.match(e2eWorkflow, /verify:updater-signature/);
-assert.match(e2eWorkflow, /latest-e2e\.json/);
-assert.match(e2eWorkflow, /Production latest changed/);
-assert.match(e2eWorkflow, /Remote E2E asset hash mismatch/);
-assert.match(e2eWorkflow, /Remote E2E updater signature verification failed/);
-assert.match(e2eWorkflow, /gh release delete/);
-assert.match(e2eWorkflow, /group: release-publication/);
-assert.strictEqual(
-  packageJson.scripts["dist:ci"],
-  "tauri build --bundles nsis --config src-tauri/tauri.ci.conf.json",
-);
-assert.match(ciWorkflow, /run: npm run dist:ci/);
-assert.doesNotMatch(ciWorkflow, /npm run dist -- --config/);
+const build = releaseWorkflow.split("\n  build:")[1].split("\n  sign:")[0];
+const sign = releaseWorkflow.split("\n  sign:")[1].split("\n  verify:")[0];
+const verify = releaseWorkflow.split("\n  verify:")[1].split("\n  publish:")[0];
+const publish = releaseWorkflow.split("\n  publish:")[1];
+assert.doesNotMatch(build + verify + publish, /TAURI_SIGNING_PRIVATE_KEY/);
+assert.doesNotMatch(sign, /actions\/checkout|npm (ci|run)|cargo |contents: write/);
+assert.match(sign, /TAURI_SIGNING_PRIVATE_KEY:/);
+assert.match(sign, /--app-version/);
+assert.match(sign, /Get-FileHash unsigned\/candidate.exe/);
+const signer = require("../package-lock.json").packages["node_modules/@tauri-apps/cli-win32-x64-msvc"];
+assert(sign.includes(signer.integrity.replace("sha512-", "")) && sign.includes(signer.resolved));
+assert.match(verify, /verify_updater_signature.exe src-tauri\/tauri.conf.json \$installer \$signature \$version/);
+assert.match(verify, /verify-updater-manifest.js/);
+assert.doesNotMatch(build + verify + sign, /contents: write/);
+assert.doesNotMatch(publish, /checkout|npm |cargo /);
+assert.match(publish, /contents: write/);
+assert.match(publish, /needs.build.outputs.sha256/);
+assert.match(publish, /needs.verify.outputs.assets/);
+for (const workflow of [releaseWorkflow, ciWorkflow]) {
+  assert.match(workflow, /npm ci --ignore-scripts/);
+  assert.match(workflow, /npm run audit:windows/);
+  assert.match(workflow, /npm run test:signatures/);
+  assert.match(workflow, /tauri.ci.conf.json -- --locked/);
+  for (const action of workflow.matchAll(/uses: (\S+)/g)) assert.match(action[1], /@[a-f0-9]{40}$/);
+}
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "updater-manifest-"));
 try {

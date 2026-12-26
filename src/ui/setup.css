@@ -355,3 +355,24 @@ footer {
 .action-message[data-kind="ok"] {
   color: var(--ok);
 }
+
+.trust-cli {
+  grid-column: 1 / -1;
+  display: grid;
+  gap: 8px;
+  justify-items: start;
+}
+
+.trust-cli[hidden] { display: none; }
+
+.trust-cli input {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--text);
+  font: 12px Consolas, monospace;
+}

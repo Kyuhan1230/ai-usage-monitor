@@ -1,9 +1,7 @@
 use crate::storage::{
     append_history_if_changed, data_dir, home_dir, now_kst_iso, read_json, write_json,
 };
-use chrono::Utc;
 use serde_json::{Map, Value, json};
-use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
@@ -38,30 +36,29 @@ fn read_percent(limit: &Map<String, Value>) -> Option<(i64, i64)> {
 }
 
 fn reset_text(limit: &Map<String, Value>) -> Option<String> {
-    for (key, value) in limit {
-        if !key.to_ascii_lowercase().contains("reset")
-            && !key.to_ascii_lowercase().contains("expire")
-            && !key.to_ascii_lowercase().contains("renew")
-        {
-            continue;
-        }
-        if let Some(epoch) = value.as_i64() {
-            let epoch = if epoch > 1_000_000_000_000 {
-                epoch / 1000
-            } else {
-                epoch
-            };
-            return crate::collector::build_codex_status(
-                &json!({"rateLimits": {"primary": {"usedPercent": 0, "windowDurationMins": 300, "resetsAt": epoch}}}),
-            )["limits"][0]["reset_text"]
-                .as_str()
-                .map(str::to_string);
-        }
-        if let Some(text) = value.as_str() {
-            return Some(text.to_string());
-        }
-    }
-    None
+    [
+        "resets_at",
+        "resetsAt",
+        "reset_at",
+        "resetAt",
+        "reset_time",
+        "resetTime",
+    ]
+    .iter()
+    .find_map(|key| {
+        let value = limit.get(*key)?;
+        let epoch = value.as_i64().or_else(|| {
+            let text = value.as_str()?;
+            text.parse::<i64>()
+                .ok()
+                .or_else(|| crate::datetime::parse(text).map(|t| t.unix_timestamp()))
+        })?;
+        crate::collector::reset_text(if epoch > 1_000_000_000_000 {
+            epoch / 1000
+        } else {
+            epoch
+        })
+    })
 }
 
 pub fn build_hook_status(raw: &str) -> Value {
@@ -93,26 +90,6 @@ pub fn build_hook_status(raw: &str) -> Value {
     })
 }
 
-fn status_time(status: &Value) -> Option<chrono::DateTime<chrono::FixedOffset>> {
-    let heartbeat = status
-        .get("capture")
-        .and_then(|value| value.get("heartbeat_at"))
-        .and_then(Value::as_str)
-        .or_else(|| status.get("captured_at").and_then(Value::as_str))?;
-    chrono::DateTime::parse_from_rfc3339(heartbeat).ok()
-}
-
-fn should_preserve_usage(status: Option<&Value>) -> bool {
-    let Some(status) = status else {
-        return false;
-    };
-    if status.get("capture_method").and_then(Value::as_str) != Some("claude_usage_command") {
-        return false;
-    }
-    status_time(status)
-        .is_some_and(|captured| Utc::now().signed_duration_since(captured).num_minutes() <= 10)
-}
-
 fn summary(status: &Value) -> String {
     let Some(limits) = status.get("limits").and_then(Value::as_array) else {
         return "Claude limits: N/A".to_string();
@@ -140,11 +117,15 @@ pub fn run_cli_hook() -> Result<(), String> {
     let history_dir = data_dir().join("history");
     let mut raw = String::new();
     io::stdin()
+        .take(1024 * 1024)
         .read_to_string(&mut raw)
         .map_err(|error| error.to_string())?;
     let status = build_hook_status(&raw);
-    let previous = read_json(&status_path);
-    if !should_preserve_usage(previous.as_ref()) {
+    // A real statusLine limit supersedes even a recent /usage summary.
+    // Keep the last good sample if Claude sends an event with no quota.
+    if status["parse_status"] == "ok" {
+        let _guard = crate::storage::lock_status(&status_path)?;
+        let previous = read_json(&status_path);
         write_json(&status_path, &status)?;
         append_history_if_changed(&history_dir, &status, previous.as_ref())?;
     }
@@ -156,69 +137,65 @@ pub fn settings_path() -> PathBuf {
     home_dir().join(".claude").join("settings.json")
 }
 
+fn hook_command(executable: &Path) -> Option<String> {
+    let path = executable.to_str()?;
+    // Claude executes the status line through a shell. Do not interpolate shell syntax.
+    if path.contains(['"', '$', '`', '%', '!', '\r', '\n']) {
+        return None;
+    }
+    Some(format!("\"{path}\" --claude-status-hook"))
+}
+
 pub fn hook_installed() -> bool {
-    read_json(&settings_path())
-        .and_then(|settings| settings.get("statusLine").cloned())
-        .and_then(|line| {
-            line.get("command")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        })
-        .is_some_and(|command| command.contains("--claude-status-hook"))
+    let Some(command) = std::env::current_exe().ok().and_then(|p| hook_command(&p)) else {
+        return false;
+    };
+    read_json(&settings_path()).is_some_and(|s| s["statusLine"]["command"] == command)
 }
 
-fn backup_path(path: &Path) -> PathBuf {
-    let stamp = now_kst_iso().replace([':', '+'], "-");
-    PathBuf::from(format!("{}.backup-{stamp}", path.display()))
-}
-
-pub fn install_hook(executable: &Path, force: bool) -> Result<Value, String> {
+pub fn install_hook(executable: &Path) -> Result<Value, String> {
     let path = settings_path();
-    let mut settings = read_json(&path).unwrap_or_else(|| json!({}));
-    if !settings.is_object() {
-        return Err("Claude settings.json이 객체가 아닙니다.".to_string());
-    }
-    let existing = settings
-        .get("statusLine")
-        .and_then(|line| line.get("command"))
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let managed = existing
-        .as_deref()
-        .is_some_and(|command| command.contains("--claude-status-hook"));
-    if existing
-        .as_deref()
-        .is_some_and(|command| !command.trim().is_empty())
-        && !managed
-        && !force
+    let command = hook_command(executable).ok_or("앱 경로로 안전한 명령을 만들 수 없습니다.")?;
+    let mut settings = if path
+        .try_exists()
+        .map_err(|_| "Claude 설정을 확인하지 못했습니다.")?
     {
-        return Ok(json!({"status": "replacement_required", "existingCommand": existing}));
-    }
-    let mut backup = None;
-    if force && existing.is_some() && path.exists() {
-        let destination = backup_path(&path);
-        fs::copy(&path, &destination).map_err(|error| error.to_string())?;
-        backup = Some(destination.display().to_string());
-    }
-    let command = format!("\"{}\" --claude-status-hook", executable.display());
-    settings
+        read_json(&path).ok_or("Claude 설정을 읽을 수 없어 원본을 유지했습니다.")?
+    } else {
+        json!({})
+    };
+    let object = settings
         .as_object_mut()
-        .expect("checked settings object")
-        .insert(
-            "statusLine".into(),
-            json!({"type": "command", "command": command}),
-        );
+        .ok_or("Claude 설정 형식을 확인해 주세요.")?;
+    if let Some(existing) = object.get("statusLine") {
+        let status = if existing["command"] == command {
+            "installed"
+        } else {
+            "replacement_required"
+        };
+        return Ok(json!({"status":status}));
+    }
+    object.insert(
+        "statusLine".into(),
+        json!({"type": "command", "command": command}),
+    );
     write_json(&path, &settings)?;
-    Ok(json!({
-        "status": "installed",
-        "existingCommand": existing,
-        "backupPath": backup
-    }))
+    Ok(json!({"status":"installed"}))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reset_fields_cannot_store_arbitrary_text() {
+        let status = build_hook_status(
+            r#"{"rate_limits":{"five_hour":{"used_percentage":25,"resets_at":"private","reset_custom":"private"}}}"#,
+        );
+        assert!(!status.to_string().contains("private"));
+        assert!(status["limits"][0]["reset_text"].is_null());
+        assert!(hook_command(Path::new("$(unknown)/monitor.exe")).is_none());
+    }
 
     #[test]
     fn statusline_payload_drops_raw_content() {

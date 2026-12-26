@@ -7,9 +7,11 @@ const PROVIDER_LABELS = { codex: "Codex", claude: "Claude" };
 
 let allRows = [];
 let selectedProvider = "all";
+let lastRows = "";
+const numberFormat = new Intl.NumberFormat(window.usageLanguage.locale());
 
 function formatNumber(value) {
-  return new Intl.NumberFormat(window.usageLanguage.locale()).format(Number(value || 0));
+  return numberFormat.format(Number(value || 0));
 }
 
 function cell(text, className = "") {
@@ -24,7 +26,7 @@ function renderRows() {
   const rows = selectedProvider === "all"
     ? allRows
     : allRows.filter((row) => row.provider === selectedProvider);
-  body.replaceChildren();
+  const fragment = document.createDocumentFragment();
   for (const row of rows) {
     const tableRow = document.createElement("tr");
     const cost = Number.isFinite(row.estimatedUsd) ? `$${row.estimatedUsd.toFixed(4)}` : "--";
@@ -39,8 +41,9 @@ function renderRows() {
       cell(formatNumber(row.totalTokens), "number"),
       cell(cost, "number"),
     );
-    body.appendChild(tableRow);
+    fragment.appendChild(tableRow);
   }
+  body.replaceChildren(fragment);
   document.getElementById("empty").hidden = rows.length > 0;
 }
 
@@ -76,24 +79,24 @@ function renderFilters(snapshot) {
 
 function render(snapshot) {
   const analytics = snapshot.analytics;
-  allRows = analytics && analytics.usage && Array.isArray(analytics.usage.rows)
-    ? analytics.usage.rows
+  const providers = detailProviders(snapshot);
+  const rows = analytics && analytics.usage && Array.isArray(analytics.usage.rows)
+    ? analytics.usage.rows.filter((row) => providers.includes(row.provider))
     : [];
+  const signature = JSON.stringify([providers, rows]);
+  if (signature === lastRows) return;
+  lastRows = signature;
+  allRows = rows;
   const totalTokens = allRows.reduce((total, row) => total + Number(row.totalTokens || 0), 0);
   document.getElementById("summary").textContent = `${allRows.length}개 날짜·모델 행 · ${formatNumber(totalTokens)} tokens · 최대 500행`;
   renderFilters(snapshot);
   renderRows();
 }
 
-async function refresh(force = false) {
-  const button = document.getElementById("refresh");
-  button.disabled = true;
-  try {
-    render(force ? await window.usageApp.refreshSnapshot() : await window.usageApp.snapshot());
-  } finally {
-    button.disabled = false;
-  }
-}
-
-document.getElementById("refresh").addEventListener("click", () => refresh(true));
-refresh();
+window.usageApp.watchUsage(render, {
+  button: document.getElementById("refresh"),
+  onError() {
+    lastRows = "";
+    document.getElementById("summary").textContent = "사용량을 갱신하지 못했습니다.";
+  },
+});

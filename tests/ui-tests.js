@@ -31,7 +31,7 @@ const tauriConfig = JSON.parse(fs.readFileSync(path.join(root, "src-tauri", "tau
 const tauriCiConfig = JSON.parse(fs.readFileSync(path.join(root, "src-tauri", "tauri.ci.conf.json"), "utf8"));
 const cargoToml = fs.readFileSync(path.join(root, "src-tauri", "Cargo.toml"), "utf8");
 const capabilities = JSON.parse(fs.readFileSync(path.join(root, "src-tauri", "capabilities", "default.json"), "utf8"));
-assert.strictEqual(packageJson.version, "1.2.17");
+assert.strictEqual(packageJson.version, "1.2.18");
 assert.strictEqual(packageJson.productName, "Codex Claude Usage");
 assert.strictEqual(tauriConfig.version, packageJson.version);
 // Cargo.toml 버전은 앱이 스스로 보고하는 버전에 섞여 들어간다.
@@ -45,7 +45,7 @@ assert.strictEqual(tauriConfig.productName, "Codex Claude Usage");
 assert.strictEqual(tauriConfig.build.frontendDist, "../src/ui");
 assert.deepStrictEqual(tauriConfig.app.windows, [], "백그라운드 시작 시 WebView를 만들면 안 됩니다.");
 assert.strictEqual(tauriConfig.bundle.windows.webviewInstallMode.type, "skip");
-assert.strictEqual(tauriConfig.bundle.windows.nsis.installerHooks, "./windows/hooks.nsh");
+assert(!tauriConfig.bundle.windows.nsis.installerHooks);
 assert(!JSON.stringify(packageJson).match(/electron|python|fastapi|node-pty/i));
 assert(!cargoToml.match(/reqwest|ureq|hyper|tauri-plugin-http/i));
 assert.strictEqual((cargoToml.match(/tauri-plugin-updater/g) || []).length, 1);
@@ -63,30 +63,22 @@ assert(capabilities.permissions.includes("core:window:allow-start-resize-draggin
 assert(!capabilities.permissions.some((permission) => permission.startsWith("updater:")), "프런트엔드에 updater plugin 권한을 직접 열면 안 됩니다.");
 
 const nsisHooks = fs.readFileSync(path.join(root, "src-tauri", "windows", "hooks.nsh"), "utf8");
-assert(nsisHooks.includes("IfSilent cli_offer_done"), "무인 설치에서는 CLI 설치 질문을 건너뛰어야 합니다.");
-assert.strictEqual((nsisHooks.match(/MB_YESNO\|MB_DEFBUTTON2/g) || []).length, 1, "기본 설치는 Codex CLI만 선택적으로 제안해야 합니다.");
-assert(nsisHooks.includes("https://chatgpt.com/codex/install.ps1"), "OpenAI 공식 Windows 설치 스크립트만 사용해야 합니다.");
-assert(!nsisHooks.includes("https://claude.ai/install.ps1"), "Claude 설치는 Setup에서 사용자가 명시적으로 선택해야 합니다.");
-assert(nsisHooks.includes("$LOCALAPPDATA\\Programs\\OpenAI\\Codex\\bin\\codex.exe"));
-assert(nsisHooks.includes("$APPDATA\\npm\\codex.cmd"));
+assert(!/nsExec|powershell|https?:/i.test(nsisHooks));
 assert(!/\bcodex(?:\.exe)?\s+login\b/i.test(nsisHooks), "설치 프로그램이 계정 로그인을 자동 실행하면 안 됩니다.");
 assert(!/\bclaude(?:\.exe)?\s+auth\s+login\b/i.test(nsisHooks), "설치 프로그램이 Claude 로그인을 자동 실행하면 안 됩니다.");
-assert(nsisHooks.indexOf("Push $0") < nsisHooks.indexOf("Pop $0"), "NSIS 훅은 본문이 쓰는 레지스터 값을 복원해야 합니다.");
 
 const trackedSource = [
   ...fs.readdirSync(path.join(root, "src-tauri", "src")).map((name) => path.join(root, "src-tauri", "src", name)),
   ...fs.readdirSync(ui).map((name) => path.join(ui, name)),
 ].filter((filePath) => fs.statSync(filePath).isFile()).map((filePath) => fs.readFileSync(filePath, "utf8")).join("\n");
-// Tauri 이벤트 구독은 네트워크 포트를 열지 않는다. 다른 listen 호출은 계속 차단한다.
-const networkScanSource = trackedSource.replace(/\bwindow\.__TAURI__\.event\.listen\s*\(/g, "tauriEventListen(");
-assert(!/0\.0\.0\.0|127\.0\.0\.1|localhost:\d+|http\.createServer|\.listen\s*\(/i.test(networkScanSource));
+// Tauri 이벤트 수신은 로컬 네트워크 리스너가 아니다.
+assert(!/0\.0\.0\.0|127\.0\.0\.1|localhost:\d+|http\.createServer|(?<!\.event)\.listen\s*\(/i.test(trackedSource));
 assert(!/setInterval\([^,]+,\s*60000\)/.test(trackedSource));
 assert.deepStrictEqual(
   [...new Set(trackedSource.match(/https?:\/\/[^"\s]+/g) || [])].sort(),
   [
-    "https://chatgpt.com/codex/install.ps1",
-    "https://claude.ai/install.ps1",
     "https://code.claude.com/docs/en/setup",
+    "https://github.com/Kyuhan1230/ai-usage-monitor/releases/download",
     "https://learn.chatgpt.com/docs/codex/cli",
     "https://openai.com/api/pricing/",
     "https://platform.claude.com/docs/en/about-claude/pricing",
@@ -121,16 +113,16 @@ assert(
     && !/\.on_window_event\([\s\S]*?CloseRequested[\s\S]*?window\.hide\(\)/.test(rustEntry),
   "네이티브 닫기 요청도 WebView를 숨기지 말고 파기해야 합니다.",
 );
-assert(rustEntry.includes('"claude auth login"'), "Claude 로그인 버튼은 실제 로그인 하위 명령을 실행해야 합니다.");
+assert(rustEntry.includes('&["auth", "login"][..]'), "Claude 로그인 버튼은 실제 로그인 하위 명령을 실행해야 합니다.");
 assert(trackedSource.includes('&["login", "status"]'), "Setup은 Codex 로그인 상태를 직접 확인해야 합니다.");
 assert(trackedSource.includes('&["auth", "status"]'), "Setup은 Claude 로그인 상태를 직접 확인해야 합니다.");
 assert(rustEntry.includes("first_window = if onboarding_complete()"), "첫 실행은 Setup 온보딩을 열어야 합니다.");
 assert(rustEntry.includes('"compact"') && rustEntry.includes('"setup"'), "온보딩 완료 여부에 따른 첫 창이 필요합니다.");
 assert(rustEntry.includes("complete_onboarding"), "사용자가 첫 설정 완료 또는 나중에를 선택할 수 있어야 합니다.");
-assert(trackedSource.includes("desktop_bundle_only"), "보호된 Codex 데스크톱 번들을 독립 CLI로 오인하면 안 됩니다.");
-assert(trackedSource.includes("current_path_values"), "실행 중 설치된 CLI를 감지하려면 최신 사용자 PATH를 다시 읽어야 합니다.");
-assert(trackedSource.includes("Programs/OpenAI/Codex/bin/codex.exe"), "Codex 공식 설치 경로를 PATH와 별도로 확인해야 합니다.");
-assert(trackedSource.includes(".local/bin/claude.exe"), "Claude 공식 설치 경로를 PATH와 별도로 확인해야 합니다.");
+assert(!/where\.exe|current_path_values|open_install_terminal|ExecutionPolicy/i.test(trackedSource), "자동 CLI 검색과 설치 스크립트 실행이 없어야 합니다.");
+assert(trackedSource.includes("actual.path == recorded_path && actual.sha256 == recorded_hash"));
+assert(trackedSource.includes("is_protected_codex_desktop_resource"));
+assert(rustEntry.includes('window.label() != "setup"'));
 assert(!fs.existsSync(path.join(root, "src", "electron")));
 assert(!fs.existsSync(path.join(root, "src", "node")));
 
@@ -404,7 +396,8 @@ assert(setupScript.includes("setProviderHidden"), "Setup에서 공급자 표시�
 assert(bridgeScript.includes('invoke("set_provider_hidden"'), "표시 설정은 전용 command를 사용해야 합니다.");
 assert(setupHtml.includes('id="claude-visibility"') && setupHtml.includes('id="codex-visibility"'), "두 공급자 모두 표시 설정이 필요합니다.");
 assert(rustEntry.includes("fn hidden_providers"), "숨긴 공급자는 로컬 설정으로 보존해야 합니다.");
-assert(rustEntry.includes('!is_hidden("codex")') && rustEntry.includes('!is_hidden("claude")'), "숨긴 공급자는 CLI 수집도 건너뛰어야 합니다.");
+const monitor = fs.readFileSync(path.join(root, "src-tauri", "src", "monitor.rs"), "utf8");
+assert(monitor.includes("!hidden.iter().any(") && /if !track.visible\s*\{\s*continue;/.test(monitor), "숨긴 공급자는 CLI 수집도 건너뛰어야 합니다.");
 assert(insightsScript.includes("if (visible.length)"), "걸러낸 뒤 남는 문구가 없으면 빈 목록을 남기지 않아야 합니다.");
 assert(compactScript.includes("el.meters.dataset.providerCount"), "Compact 그리드 열 수는 표시 대상 공급자 수에서 파생해야 합니다.");
 assert(/\.meters\[data-provider-count="1"\]\s*\{[^}]*grid-template-columns:\s*minmax\(0, 1fr\)/s.test(compactCss), "공급자가 하나면 카드가 가로 폭을 모두 써야 합니다.");
@@ -543,14 +536,20 @@ const selectedClaudeOnly = deriveSetupView(
   { setupMode: "claudeOnly", claudeSectionExpanded: true },
 );
 assert.strictEqual(selectedClaudeOnly.canComplete, true);
-assert(rustEntry.includes("let codex_ready = codex && codex_cli_state() == CliState::Ready"), "설치된 공급자만 수집해야 합니다.");
-assert(rustEntry.includes("let claude_ready = claude && claude_cli_state() == CliState::Ready"), "설치된 공급자만 수집해야 합니다.");
+for (const provider of ["codex", "claude"]) {
+  assert(new RegExp(`fn capture_${provider}\\([^}]+resolve_${provider}_command\\(\\).ok_or_else`).test(trackedSource), "설치된 CLI만 실행해야 합니다.");
+}
 assert(setupHtml.includes('id="activity-monitoring"'), "활동 기반 자동 확인은 사용자가 켜고 끌 수 있어야 합니다.");
 assert(setupScript.includes("setActivityMonitoring"), "자동 확인 설정은 백엔드에 명시적으로 저장해야 합니다.");
-assert(rustEntry.includes("CODEX_REFRESH_INTERVAL: Duration = Duration::from_secs(180)"), "Codex 자동 확인 간격은 3분이어야 합니다.");
-assert(rustEntry.includes("CLAUDE_REFRESH_COOLDOWN_MS: i64 = 5 * 60 * 1000"), "Claude 활동 기반 확인 간격은 최소 5분이어야 합니다.");
-assert(setupScript.includes("Codex는 사용 여부와 관계없이 3분마다"), "Setup에서 Codex 자동 확인 간격을 알려야 합니다.");
-assert(rustEntry.includes("if !activity_monitoring_enabled()"), "자동 확인을 끄면 활동 파일을 반복 스캔하지 않아야 합니다.");
+assert(rustEntry.includes("CODEX_REFRESH_INTERVAL: Duration = Duration::from_secs(180)"));
+assert(rustEntry.includes("AUTO_REFRESH_COOLDOWN_MS"), "활동 기반 수집에는 최소 실행 간격이 필요합니다.");
+assert(rustEntry.includes("AUTO_REFRESH_COOLDOWN_MS: i64 = 5 * 60 * 1000"), "활동 중 CLI 수집 간격은 최소 5분이어야 합니다.");
+assert(/if !enabled && !manual\s*\{\s*continue;/.test(monitor), "자동 확인을 끄면 활동 파일을 반복 스캔하지 않아야 합니다.");
+assert(monitor.includes('app.emit("usage-changed", ())'), "창 사이에는 원본 데이터 없이 갱신 신호만 전송해야 합니다.");
+assert(!trackedSource.includes('Command::new("where.exe")'), "자동 수집은 작업 폴더에서 프로그램을 검색하면 안 됩니다.");
+for (const script of [compactScript, insightsScript, detailsScript, setupScript]) {
+  assert(script.includes("usageApp.watchUsage("), "열린 창은 모두 갱신 신호를 받아야 합니다.");
+}
 assert(rustEntry.includes("start_activity_monitor(app.handle().clone())"), "트레이 런타임에서 활동 감시를 시작해야 합니다.");
 assert(rustEntry.includes("start_update_monitor(app.handle().clone())"), "앱 시작 후 지속형 업데이트 monitor를 시작해야 합니다.");
 assert(trackedSource.includes("AUTO_CHECK_DELAY_SECONDS: u64 = 15"), "자동 업데이트 확인은 시작 뒤 15초를 기다려야 합니다.");

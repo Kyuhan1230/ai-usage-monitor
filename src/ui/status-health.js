@@ -21,15 +21,12 @@
   ]);
   const UPDATING_STATES = new Set(["capturing", "session_starting"]);
 
-  function freshnessLimitMs(pollIntervalMs) {
-    if (!Number.isFinite(pollIntervalMs) || pollIntervalMs <= 0) {
-      return 10 * 60 * 1000;
-    }
-    return Math.max(pollIntervalMs * 2 + 30 * 1000, 150 * 1000);
+  function freshnessLimitMs(freshnessMs) {
+    return Number.isFinite(freshnessMs) && freshnessMs > 0 ? freshnessMs : 10 * 60 * 1000;
   }
 
-  function isFresh(ageMs, pollIntervalMs) {
-    return Number.isFinite(ageMs) && ageMs <= freshnessLimitMs(pollIntervalMs);
+  function isFresh(ageMs, freshnessMs) {
+    return Number.isFinite(ageMs) && ageMs <= freshnessLimitMs(freshnessMs);
   }
 
   function stateText({ connected, ageMs, staleText, captureState, freshnessMs }) {
