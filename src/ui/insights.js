@@ -405,7 +405,10 @@ function staleProviders(snapshot, providers) {
   return new Set(providers.filter((provider) => {
     const state = snapshot[provider];
     const freshness = snapshot.capture[`${provider}FreshnessMs`];
-    return state.connected && Number.isFinite(state.ageMs) && state.ageMs > freshness;
+    return !state.connected || !Number.isFinite(state.ageMs) || state.ageMs > freshness
+      || !Object.values(state.limits).some((limit) =>
+        Number.isFinite(limit?.remaining_percent)
+        && (!Number.isFinite(limit.resetAtMs) || limit.resetAtMs > Date.now()));
   }));
 }
 
@@ -473,14 +476,16 @@ function renderDecision(analytics, snapshot, providers) {
     ? `${PROVIDER_LABELS[priority.provider]} · ${LIMIT_LABELS[priority.limitType] || priority.limitType}`
     : "가장 먼저 확인할 한도";
   detail.textContent = stalePriority || (!priority && stale.size)
-    ? "마지막 수집 후 10분이 지났습니다. 이전 값 대신 최신 사용량으로 다시 계산하세요."
+    ? "최신 한도 기록을 기다리고 있습니다."
     : priority
     ? `${priority.remainingPercent}% 남음${priorityLimit && Number.isFinite(priorityLimit.depletionRatePercentPerHour) ? ` · 현재 ${formatRate(priorityLimit.depletionRatePercentPerHour)}` : ""}${priorityLimit && Number.isFinite(priorityLimit.safeRatePercentPerHour) ? ` · 허용 ${formatRate(priorityLimit.safeRatePercentPerHour)}` : ""}`
     : hasKnownForecast
       ? "최근 평균 사용 속도를 기준으로 한 결과입니다. 작업량이 크게 달라지면 다시 계산하세요."
       : "수집 횟수가 아니라 실제 잔여량 변화가 있어야 소진 속도를 계산할 수 있습니다.";
   primaryAction.textContent = stalePriority || (!priority && stale.size)
-    ? "지금 다시 계산해 최신 사용량을 확인하세요."
+    ? snapshot.monitoring?.enabled
+      ? "새 사용 기록이 도착하면 자동으로 반영됩니다."
+      : "지금 다시 계산해 최신 사용량을 확인하세요."
     : warning && warning.reason === "forecast_before_reset" && warning.confidence === "low"
     ? "고갈 시점의 오차가 큽니다. 큰 작업을 나누고 사용량을 줄이세요."
     : !hasKnownForecast && !priority
@@ -506,7 +511,9 @@ function render(snapshot) {
     return;
   }
   if (!analytics) {
-    empty.textContent = "분석할 기록이 아직 없습니다. 컴팩트 창에서 새로고침한 뒤 다시 확인하세요.";
+    empty.textContent = snapshot.monitoring?.enabled
+      ? "새 사용 기록이 도착하면 자동으로 반영됩니다."
+      : "분석할 기록이 아직 없습니다. 컴팩트 창에서 새로고침한 뒤 다시 확인하세요.";
     empty.hidden = false;
     content.hidden = true;
     return;

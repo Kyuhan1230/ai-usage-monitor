@@ -217,6 +217,13 @@
       };
     }
     if (!hasKnownForecast) {
+      if (limits.some((limit) => Number.isFinite(limit.depletionRatePercentPerHour))) {
+        return {
+          tone: "neutral",
+          status: "리셋 전 소진 여부 계산 중",
+          action: "속도 변화가 더 쌓이면 소진 시점을 예측합니다.",
+        };
+      }
       return {
         tone: "neutral",
         status: `${label} 소진 속도 계산 전`,

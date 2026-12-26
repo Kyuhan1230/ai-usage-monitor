@@ -31,7 +31,7 @@ const tauriConfig = JSON.parse(fs.readFileSync(path.join(root, "src-tauri", "tau
 const tauriCiConfig = JSON.parse(fs.readFileSync(path.join(root, "src-tauri", "tauri.ci.conf.json"), "utf8"));
 const cargoToml = fs.readFileSync(path.join(root, "src-tauri", "Cargo.toml"), "utf8");
 const capabilities = JSON.parse(fs.readFileSync(path.join(root, "src-tauri", "capabilities", "default.json"), "utf8"));
-assert.strictEqual(packageJson.version, "1.2.18");
+assert.strictEqual(packageJson.version, "1.2.19");
 assert.strictEqual(packageJson.productName, "Codex Claude Usage");
 assert.strictEqual(tauriConfig.version, packageJson.version);
 // Cargo.toml 버전은 앱이 스스로 보고하는 버전에 섞여 들어간다.
@@ -403,10 +403,10 @@ assert(compactScript.includes("el.meters.dataset.providerCount"), "Compact 그�
 assert(/\.meters\[data-provider-count="1"\]\s*\{[^}]*grid-template-columns:\s*minmax\(0, 1fr\)/s.test(compactCss), "공급자가 하나면 카드가 가로 폭을 모두 써야 합니다.");
 assert(insightsScript.includes("singleProvider && singleProvider.comparison"), "단일 공급자 화면의 비교값에 미표시 공급자가 섞이면 안 됩니다.");
 assert(!compactHtml.includes('class="dial"'), "의미가 모호한 대표 원형 게이지를 사용하면 안 됩니다.");
-for (const id of ["codex-five-hour-bar", "codex-weekly-bar", "claude-five-hour-bar", "claude-seven-day-bar"]) {
+for (const id of ["codex-five-hour-bar", "codex-weekly-bar", "codex-monthly-bar", "claude-five-hour-bar", "claude-seven-day-bar"]) {
   assert(compactHtml.includes(`id="${id}"`), `Compact 한도 막대 누락: ${id}`);
 }
-for (const id of ["codex-five-hour-rate", "codex-weekly-rate", "claude-five-hour-rate", "claude-seven-day-rate"]) {
+for (const id of ["codex-five-hour-rate", "codex-weekly-rate", "codex-monthly-rate", "claude-five-hour-rate", "claude-seven-day-rate"]) {
   assert(compactHtml.includes(`id="${id}"`), `Compact 소진 속도 누락: ${id}`);
 }
 assert(compactScript.includes("function renderLimitRate"), "Compact 창은 한도별 시간당 소진 속도를 렌더링해야 합니다.");
@@ -439,7 +439,7 @@ for (const id of ["codex-decision", "claude-decision"]) {
   assert(compactHtml.includes(`id="${id}"`) && compactHtml.includes('aria-live="polite"'), `공급자별 메시지 누락: ${id}`);
 }
 assert(compactHtml.includes('class="provider-icon"'), "각 공급자 카드에 단색 아이콘이 필요합니다.");
-assert.strictEqual((compactHtml.match(/class="scope-visual"/g) || []).length, 4, "각 한도의 포함 범위를 미니 스케일로 표시해야 합니다.");
+assert.strictEqual((compactHtml.match(/class="scope-visual"/g) || []).length, 5, "각 한도의 포함 범위를 미니 스케일로 표시해야 합니다.");
 assert.strictEqual((compactHtml.match(/class="limit-meta"/g) || []).length, 2, "리셋과 갱신 시각은 카드마다 한 줄로 묶어야 합니다.");
 assert(compactCss.includes('.limit-name[data-scope="long"] .scope-visual i'), "단기와 장기 한도의 시각적 범위를 구분해야 합니다.");
 assert(compactScript.includes('dataset.level = level(percent)'), "잔여 퍼센트 숫자에 임계값 상태를 표시해야 합니다.");

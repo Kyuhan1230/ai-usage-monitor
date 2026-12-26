@@ -92,6 +92,7 @@ The project currently publishes an NSIS installer, not a portable ZIP.
 - Stores status, settings, history, and derived analytics under `~/.codex-usage-wrapper`.
 - Opens no local HTTP server or listening port.
 - **Auto-refresh** follows local changes. With automatic checks enabled, visible and approved Codex runs every three minutes. Claude checks run as needed at least five minutes apart.
+- **Today’s tokens** in the compact window follow local usage even when the quota percentage stays the same. Totals use the Korean calendar day (KST). Each reported limit shows a countdown when the provider supplies a reset time.
 - Contacts GitHub Releases to check for updates. Provider network requests are made by the respective CLIs.
 
 See [PRIVACY.md](docs/PRIVACY.md) for the complete data and network inventory.

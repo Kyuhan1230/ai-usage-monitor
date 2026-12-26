@@ -35,7 +35,7 @@ fn read_percent(limit: &Map<String, Value>) -> Option<(i64, i64)> {
     None
 }
 
-fn reset_text(limit: &Map<String, Value>) -> Option<String> {
+fn reset_epoch(limit: &Map<String, Value>) -> Option<i64> {
     [
         "resets_at",
         "resetsAt",
@@ -53,11 +53,12 @@ fn reset_text(limit: &Map<String, Value>) -> Option<String> {
                 .ok()
                 .or_else(|| crate::datetime::parse(text).map(|t| t.unix_timestamp()))
         })?;
-        crate::collector::reset_text(if epoch > 1_000_000_000_000 {
+        let seconds = if epoch > 1_000_000_000_000 {
             epoch / 1000
         } else {
             epoch
-        })
+        };
+        crate::collector::reset_text(seconds).map(|_| seconds)
     })
 }
 
@@ -71,11 +72,13 @@ pub fn build_hook_status(raw: &str) -> Value {
         .filter_map(|kind| {
             let limit = rate_limits?.get(*kind)?.as_object()?;
             let (used, remaining) = read_percent(limit)?;
+            let reset = reset_epoch(limit);
             Some(json!({
                 "type": kind,
                 "used_percent": used,
                 "remaining_percent": remaining,
-                "reset_text": reset_text(limit)
+                "resets_at": reset,
+                "reset_text": reset.and_then(crate::collector::reset_text)
             }))
         })
         .collect::<Vec<_>>();
@@ -195,6 +198,16 @@ mod tests {
         assert!(!status.to_string().contains("private"));
         assert!(status["limits"][0]["reset_text"].is_null());
         assert!(hook_command(Path::new("$(unknown)/monitor.exe")).is_none());
+    }
+
+    #[test]
+    fn statusline_retains_exact_reset_seconds() {
+        let status = build_hook_status(
+            r#"{"rate_limits":{"five_hour":{"used_percentage":35,"resets_at":1800000045000},"seven_day":{"used_percentage":5,"resetsAt":1800000045}}}"#,
+        );
+        for item in status["limits"].as_array().unwrap() {
+            assert_eq!(item["resets_at"], 1_800_000_045);
+        }
     }
 
     #[test]

@@ -116,6 +116,51 @@ async function main() {
   context.window.usageApp.snapshot = app.snapshot;
   assert.strictEqual(elements["codex-five-hour"].textContent, "64%");
 
+  const now = Date.now();
+  const { limitReading } = context.window.usageStatusHealth;
+  const reading = (minutes) => limitReading({ remaining_percent: 0, resetAtMs: now + minutes * 60000 }, now);
+  assert.strictEqual(reading(61).countdown, "1시간 1분 후 리셋");
+  assert.strictEqual(reading(1440).countdown, "1일 0시간 후 리셋");
+  assert.strictEqual(reading(0.2).countdown, "1분 후 리셋");
+  assert.strictEqual(reading(0.2).percent, 0);
+  assert.strictEqual(reading(0).percent, null);
+  assert.strictEqual(limitReading({ remaining_percent: 101 }, now), null);
+  snapshot.monitoring.enabled = true;
+  snapshot.codex.status = { source: "codex_session", captured_at: new Date(now).toISOString() };
+  snapshot.codex.ageMs = 100;
+  snapshot.codex.limits = { weekly: { remaining_percent: 97, resetAtMs: now + 86400000 } };
+  snapshot.analytics = {
+    generatedAt: new Date(now).toISOString(),
+    providers: { codex: { comparison: { todayTokens: 1234567 }, limits: {} } },
+  };
+  snapshot.refresh = { state: "partial", errors: { codex: "cli_approval_required" } };
+  await events["usage-changed"]();
+  assert.strictEqual(elements["codex-five-hour-row"].hidden, true);
+  assert.strictEqual(elements["codex-monthly-row"].hidden, true);
+  assert.strictEqual(elements["codex-weekly-row"].hidden, false);
+  assert.strictEqual(elements["codex-weekly"].textContent, "97%");
+  assert.strictEqual(elements["codex-today"].textContent, "오늘 1,234,567 토큰");
+  assert.strictEqual(elements["codex-state"].textContent, "세션 수신");
+  assert.strictEqual(elements["codex-approval"].hidden, true);
+  snapshot.analytics.providers.codex.comparison.todayTokens++;
+  await timers[0]();
+  assert.strictEqual(elements["codex-today"].textContent, "오늘 1,234,568 토큰");
+  assert.strictEqual(elements["codex-weekly"].textContent, "97%");
+  snapshot.codex.limits.weekly.resetAtMs = now - 1;
+  snapshot.analytics.generatedAt = new Date(now - 86400000).toISOString();
+  await events["usage-changed"]();
+  assert.strictEqual(elements["codex-weekly-bar"].hidden, true);
+  assert.strictEqual(elements["codex-weekly"].textContent, "—");
+  assert.strictEqual(elements["codex-today"].hidden, true);
+  assert.strictEqual(elements["codex-approval"].hidden, false);
+  assert(!elements["codex-decision-action"].textContent.includes("새로고침"));
+  snapshot.codex.limits = { monthly: { remaining_percent: 0 } };
+  await events["usage-changed"]();
+  assert.strictEqual(elements["codex-monthly-row"].hidden, false);
+  assert.strictEqual(elements["codex-monthly"].textContent, "0%");
+  assert.strictEqual(collections, 1);
+  snapshot.monitoring.enabled = false;
+
   elements["show-claude"].checked = false;
   await elements["show-claude"].listeners.change();
   assert.deepStrictEqual(snapshot.hiddenProviders, ["claude"]);
