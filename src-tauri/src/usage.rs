@@ -554,10 +554,16 @@ impl UsageIndex {
                     }
                     Provider::Claude => parse_claude(file, meta.len()),
                 });
-                let Ok(Parsed { rows, log, cursor }) = parsed else {
+                let Ok(Parsed {
+                    rows,
+                    mut log,
+                    cursor,
+                }) = parsed
+                else {
                     complete = false;
                     continue;
                 };
+                log.bind_session(name, &key);
                 scan.activity |= !unchanged;
                 projects_changed |= !unchanged
                     && !log

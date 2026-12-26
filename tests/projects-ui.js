@@ -5,6 +5,18 @@ const path = require("node:path");
 
 function fixture() {
   window.__usageDelta = 0;
+  window.__sent=[];
+  window.__ready=true;
+  window.__draft=selection=>{
+    window.__selection=selection;
+    const stats={tasks:2,tokens:700240,cacheRead:620000,freshInput:80200,output:40,
+      records:13,longInputs:5,emptyWaits:4,maxIdentical:1,failures:0,flagged:1};
+    return {ready:window.__ready,id:14,prompt:"Only aggregate counts for G1",groups:[{
+      id:"G1",name:window.__ready ? "Codex · 2026-12-26 · 4a967f" : "<img src=x onerror=bad>",stats,
+      tasks:[{id:"G1.1",provider:"codex",session:"4a967f",at:null,date:"2026-12-26",number:3,stats}]
+    }]};
+  };
+  window.__requestReview=id=>{window.__sent.push(id);return "<img src=x> no HTML";};
   window.__projectCalls = [];
   window.__report = (q) => {
     window.__projectCalls.push(q);
@@ -53,6 +65,42 @@ async function testProjects({navigate, evaluate, cdp, wait, output}) {
   assert.strictEqual(await evaluate("document.querySelectorAll('.folder').length"),5);
   assert.strictEqual(await evaluate("document.querySelectorAll('#project-list img').length"),0);
   assert(!(await read("#project-list")).includes("D:/work"));
+  await click("#scope-picker [data-group=project]");
+  assert.equal(await evaluate("window.__projectCalls.at(-1).group"),"project");
+  await click(".pick input");
+  assert.equal(await read("#open-review","disabled"),false);
+  await evaluate("window.__usageDelta=100;window.__notify()");
+  await wait(60);
+  assert.equal(await read(".pick input","checked"),true);
+  await click("#scope-picker [data-group=session]");
+  assert.equal(await read("#path-option","hidden"),true);
+  assert.equal(await read("#project-search","placeholder"),"세션 검색");
+  assert.equal(await read("#open-review","disabled"),true);
+  await click(".pick input");
+  await click("#open-review");
+  assert.equal(await read("#review","open"),true);
+  assert.equal(await evaluate("window.__sent.length"),0);
+  assert.equal(await evaluate("window.__selection.group"),"session");
+  assert.equal(await evaluate("window.__selection.keys.join()"),"p1");
+  assert.equal(await evaluate("document.querySelectorAll('#review img').length"),0);
+  assert((await read("#review-groups")).includes("빈 대기"));
+  await capture("selected-review");
+  await click("#send-review");
+  await click("#send-review");
+  assert.equal(await evaluate("window.__sent.join()"),"14");
+  assert.equal(await evaluate("document.querySelectorAll('#review img').length"),0);
+  assert((await read("#review-answer")).includes("<img"));
+  await click("#close-review");
+  await evaluate("window.__ready=false");
+  await click("#open-review");
+  assert.equal(await read("#send-review","disabled"),true);
+  assert.equal(await read("#review-setup","hidden"),false);
+  assert.equal(await evaluate("document.querySelectorAll('#review img').length"),0);
+  assert((await read("#review-groups")).includes("<img"));
+  assert.equal(await read("#copy-review","disabled"),false);
+  await click("#close-review");
+  await click("#scope-picker [data-group=directory]");
+  assert.equal(await read("#open-review","disabled"),true);
   await click(".task summary");
   await capture("project-list");
   await click(".folder");
@@ -86,6 +134,11 @@ async function testProjects({navigate, evaluate, cdp, wait, output}) {
   assert(await evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth"));
   assert((await read("#project-summary")).includes("tokens"));
   await capture("project-mobile");
+  await click(".pick input");
+  await click("#open-review");
+  assert(await evaluate("document.querySelector('#review').scrollWidth <= document.querySelector('#review').clientWidth"));
+  await capture("selected-mobile");
+  await click("#close-review");
   await evaluate("localStorage.setItem(window.usageLanguage.STORAGE_KEY,'ko')");
 }
 

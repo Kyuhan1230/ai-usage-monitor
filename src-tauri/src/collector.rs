@@ -59,13 +59,13 @@ impl CliState {
 }
 
 #[cfg(windows)]
-fn hide_window(command: &mut Command) {
+pub(crate) fn hide_window(command: &mut Command) {
     use std::os::windows::process::CommandExt;
     command.creation_flags(CREATE_NO_WINDOW);
 }
 
 #[cfg(not(windows))]
-fn hide_window(_command: &mut Command) {}
+pub(crate) fn hide_window(_command: &mut Command) {}
 
 fn is_protected_codex_desktop_resource(path: &Path) -> bool {
     let normalized = path

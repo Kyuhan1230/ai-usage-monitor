@@ -158,3 +158,59 @@ select, input[type="search"] { border: 1px solid var(--line); border-radius: var
   #project-summary { gap: 6px; }
   #project-summary strong { font-size: 20px; }
 }
+
+/* Select scopes independently of the active detail view. */
+.directories .pane-head { gap: 4px; padding: 10px 12px; flex-wrap: wrap; }
+#scope-picker { min-width: 0; background: var(--bg); }
+#scope-picker button { padding: 0 8px; }
+#scope-picker [aria-pressed=true] { color: var(--accent); background: var(--panel-2); }
+#scope-hint { line-height: 1.45; padding-bottom: 9px; }
+#project-list { flex: 1; }
+.pick-row { display: grid; grid-template-columns: 34px minmax(0,1fr); border-top: 1px solid var(--line); }
+.pick-row .folder { border-top: 0; padding-left: 4px; min-width: 0; }
+.pick { display: grid; place-content: start center; padding-top: 15px; cursor: pointer; }
+.pick input { width: 15px; height: 15px; margin: 0; cursor: pointer; accent-color: var(--accent); }
+.pick-row:has(input:checked) { background: color-mix(in srgb,var(--accent) 7%, transparent); }
+.review-bar, #review header, #review footer { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 10px 14px; }
+.review-bar, #review footer { border-top: 1px solid var(--line); }
+.review-bar { font-size: 12px; color: var(--muted); }
+.review-bar button { padding: 0 9px; min-height: 30px; }
+#open-review, #send-review { margin-left: auto; }
+#open-review:enabled, #send-review:enabled { background: var(--accent); color: var(--bg); font-weight: 650; }
+#open-review:enabled:hover, #send-review:enabled:hover { filter: brightness(1.08); }
+#review { width: min(720px, 95vw); max-height: 92vh; padding: 0; border: 1px solid var(--line); background: var(--panel); color: var(--text); border-radius: var(--card-radius); }
+#review[open] { display: flex; flex-direction: column; }
+#review::backdrop { background: #050a14a6; }
+#review header { justify-content: space-between; border-bottom: 1px solid var(--line); }
+#review header, #review footer { flex-shrink: 0; }
+#review-scroll { overflow: auto; padding: 0 18px 16px; line-height: 1.55; }
+#review-context, #review-notice, #review-status, .review-samples, #review-payload { font-size: 13px; color: var(--muted); }
+#review-notice, #review-status { margin: 9px 0 0; }
+#review-notice { padding: 10px 0; border-top: 1px solid var(--line); }
+#review-status:empty { display: none; }
+.review-sample p { line-height: 1.5; }
+#review-status, .alias { color: var(--accent); }
+#review summary { cursor: pointer; }
+.review-group { background: var(--bg); border: 1px solid var(--line); border-radius: var(--control-radius); margin-bottom: 12px; padding: 14px; }
+.review-group h3, .review-sample { display: grid; align-items: baseline; grid-template-columns: auto minmax(0,1fr) auto; gap: 4px 10px; margin: 0; overflow-wrap: anywhere; }
+.review-group h3 { font-size: 16px; }
+.alias { font: bold 13px Consolas, monospace; }
+.review-metrics { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 10px; margin: 12px 0 0; font-size: 12px; color: var(--muted); }
+.review-metrics strong { display: block; color: var(--text); font-size: 14px; overflow-wrap: anywhere; }
+.suggestion { font-size: 13px; margin: 12px 0; }
+.review-samples { font-size: 12px; color: var(--muted); }
+.review-sample { border-top: 1px solid var(--line); padding: 8px 0 0; margin-top: 8px; }
+.review-sample p { grid-column: 2 / -1; margin: 0; color: var(--text); }
+#review-prompt, #review-answer { white-space: pre-wrap; overflow-wrap: anywhere; unicode-bidi: plaintext; }
+#review-prompt { max-height: 155px; overflow: auto; }
+#review-answer { line-height: 1.75; }
+@media(max-width: 740px) {
+  .directories { min-height: 430px; }
+  #review-scroll { padding: 0 12px 12px; }
+  #review footer { padding: 8px; gap: 5px; }
+  #review footer button { font-size: 12px; padding: 0 7px; }
+  .review-metrics { grid-template-columns: 1fr; gap: 2px; }
+  .review-metrics strong { float: right; }
+  .review-sample { grid-template-columns: auto minmax(0,1fr); }
+  .review-sample .digits { grid-column: 2; }
+}

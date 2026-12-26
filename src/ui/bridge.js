@@ -87,6 +87,8 @@ window.usageApp = {
   watchUsage,
   snapshot: () => invoke("snapshot"),
   projectUsage: (query) => invoke("project_usage", { query }),
+  prepareReview: (selection) => invoke("prepare_usage_review", { selection }),
+  requestReview: (id) => invoke("request_usage_review", { id }),
   refreshSnapshot: () => invoke("refresh_snapshot"),
   setupSnapshot: () => invoke("setup_snapshot"),
   refreshSetupSnapshot: () => invoke("refresh_setup_snapshot"),

@@ -35,19 +35,29 @@
     <section id="projects-view">
       <div class="report-line">
         <div id="project-summary" data-literal>…</div>
-        <label><input type="checkbox" id="reveal-paths"> <span>상위 경로 표시</span></label>
+        <label id="path-option"><input type="checkbox" id="reveal-paths"> <span>상위 경로 표시</span></label>
       </div>
       <p id="project-status" class="empty" role="status" data-literal hidden></p>
       <div id="workspace" class="workspace" hidden>
         <section class="directories pane">
           <header class="pane-head">
-            <h2>작업 폴더</h2>
+            <div id="scope-picker" class="switch" data-literal role="group">
+              <button type="button" data-group="project" aria-pressed="false">프로젝트</button>
+              <button type="button" data-group="session" aria-pressed="false">세션</button>
+              <button type="button" data-group="directory" aria-pressed="true">디렉터리</button>
+            </div>
             <button type="button" id="all-projects">전체 보기</button>
           </header>
-          <input id="project-search" type="search" autocomplete="off" maxlength="100" spellcheck="false" aria-label="폴더 검색" placeholder="폴더 검색">
+          <p class="reason" id="scope-hint" data-literal></p>
+          <input id="project-search" data-literal type="search" autocomplete="off" maxlength="100" spellcheck="false" aria-label="폴더 검색" placeholder="폴더 검색">
           <div class="legend"><span class="codex">Codex</span><span class="claude">Claude</span></div>
           <div id="project-list" class="scroll-list" data-literal></div>
           <div id="project-pages" class="pages" data-literal hidden></div>
+          <div class="review-bar" data-literal>
+            <span id="pick-hint" aria-live="polite"></span>
+            <button type="button" id="clear-review" hidden></button>
+            <button type="button" id="open-review" disabled></button>
+          </div>
         </section>
         <section class="tasks pane">
           <header class="pane-head">
@@ -93,8 +103,25 @@
     </section>
     <p class="fine-print">원본 프롬프트와 응답은 표시하거나 복사하지 않습니다. 비용은 구독 청구액이 아닌 공식 API 표준 정가 등가 추정입니다.</p>
   </main>
+  <dialog id="review" aria-labelledby="review-title" data-literal>
+    <header><h2 id="review-title"></h2><button id="close-review" type="button" autofocus></button></header>
+    <section id="review-scroll">
+      <p id="review-context"></p>
+      <div id="review-groups"></div>
+      <details id="review-payload" hidden><summary></summary><pre id="review-prompt" tabindex="0"></pre></details>
+      <p id="review-notice"></p>
+      <p id="review-status" role="status"></p>
+      <article id="review-result" hidden><h3></h3><div id="review-answer"></div></article>
+    </section>
+    <footer>
+      <button id="copy-review" type="button" disabled></button>
+      <button id="review-setup" type="button" hidden></button>
+      <button id="send-review" type="button" disabled></button>
+    </footer>
+  </dialog>
   <script src="bridge.js"></script>
   <script src="provider-view.js"></script>
+  <script src="review.js"></script>
   <script src="projects.js"></script>
   <script src="details.js"></script>
 </body>

@@ -5,6 +5,7 @@ mod datetime;
 mod hook;
 mod monitor;
 mod projects;
+mod review_runner;
 mod storage;
 mod taskbar_widget;
 mod tray_usage;
@@ -30,6 +31,7 @@ use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindo
 use tauri_plugin_notification::NotificationExt;
 
 struct RuntimeState {
+    review: review_runner::ReviewState,
     project_books: Mutex<Option<std::sync::Arc<projects::Books>>>,
     setup_check: Mutex<()>,
     manual_check: Mutex<()>,
@@ -56,6 +58,7 @@ impl Default for RuntimeState {
     fn default() -> Self {
         Self {
             project_books: Mutex::new(None),
+            review: review_runner::ReviewState::default(),
             setup_check: Mutex::new(()),
             manual_check: Mutex::new(()),
             monitor: OnceLock::new(),
@@ -523,6 +526,45 @@ fn notify_alerts(app: &AppHandle, report: &Value) {
 
 fn start_activity_monitor(app: AppHandle) {
     monitor::start(app);
+}
+
+#[tauri::command]
+async fn prepare_usage_review(
+    window: WebviewWindow,
+    app: AppHandle,
+    selection: projects::review::Selection,
+) -> Result<Value, String> {
+    require_window(&window, &["details"])?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<RuntimeState>();
+        let books = state
+            .project_books
+            .lock()
+            .map_err(|_| "expired")?
+            .clone()
+            .ok_or("expired")?;
+        let hidden = hidden_providers();
+        let visible = !hidden.iter().any(|p| p == "codex");
+        let (draft, mut view) = books.prepare(selection, hidden, crate::datetime::now_ms())?;
+        view["ready"] = json!(visible && resolve_codex_command().is_some());
+        view["codexHidden"] = json!(!visible);
+        *state.review.draft.lock().map_err(|_| "expired")? = Some(draft);
+        Ok::<_, String>(view)
+    })
+    .await
+    .map_err(|_| "failed")?
+}
+
+#[tauri::command]
+async fn request_usage_review(
+    window: WebviewWindow,
+    app: AppHandle,
+    id: u64,
+) -> Result<String, String> {
+    require_window(&window, &["details"])?;
+    tauri::async_runtime::spawn_blocking(move || app.state::<RuntimeState>().review.run(id))
+        .await
+        .map_err(|_| "failed")?
 }
 
 #[tauri::command]
@@ -1314,6 +1356,8 @@ pub fn run() {
             taskbar_usage,
             refresh_snapshot,
             project_usage,
+            prepare_usage_review,
+            request_usage_review,
             setup_snapshot,
             refresh_setup_snapshot,
             complete_onboarding,

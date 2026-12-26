@@ -12,7 +12,7 @@
     read: t("파일 읽기", "Reading"), search: t("검색", "Search"),
     chat: t("대화", "Conversation"), other: t("기타 도구", "Other tools"),
   };
-  const query = {provider: "all", days: 0, directory: null, onlyFlagged: false,
+  const query = {provider: "all", group: "directory", days: 0, directory: null, onlyFlagged: false,
     projectPage: 0, taskPage: 0, reveal: false, search: ""};
   let revision = 0;
   let busy = false;
@@ -30,10 +30,17 @@
     return el;
   }
 
+  const review = window.usageReview({query, t, n, english, time, node, folder});
+  const scopes = {
+    directory: [t("디렉터리", "Directory"), "directories", t("작업 당시 폴더별로 모았습니다.", "Working folder at the time of each task.")],
+    session: [t("세션", "Session"), "sessions", t("대화 기록 파일별로 모았습니다. 끝 6자리는 구분용입니다.", "One log per session. The suffix distinguishes sessions.")],
+    project: [t("프로젝트", "Project"), "projects", t("세션을 시작한 폴더가 같으면 한 프로젝트로 묶습니다.", "Sessions starting in the same folder form one project.")],
+  };
+  const scope = () => scopes[query.group];
   function heading(report) {
     $("project-summary").replaceChildren(node("strong", "", n(report.tokens)), node("span", "",
-      t(`토큰 · 폴더 ${n(report.projectCount)}개 · 작업 ${n(report.count)}개`,
-        `tokens · ${n(report.projectCount)} folders · ${n(report.count)} tasks`)));
+      t(`토큰 · ${scope()[0]} ${n(report.projectCount)}개 · 작업 ${n(report.count)}개`,
+        `tokens · ${n(report.projectCount)} ${scope()[1]} · ${n(report.count)} tasks`)));
     const focus = query.directory === null ? t("전체 작업", "All tasks") : folder(report.selectedName);
     $("task-heading").textContent = focus;
     $("task-heading").title = focus;
@@ -99,11 +106,20 @@
     sub.append(node("span", "", t(`${pct} · 작업 ${n(item.count)}개`, `${pct} · ${n(item.count)} tasks`)));
     if (item.flagged) sub.append(node("span", "flag", t(`점검 ${n(item.flagged)}`, `${n(item.flagged)} to review`)));
     button.append(head, bar, sub);
-    return button;
+    return review.wrap(button,item);
   }
 
   function evidence(task) {
     const reasons = [];
+    if (task.idle >= 3) reasons.push([
+      t(`빈 대기 ${n(task.idle)}회`, `${n(task.idle)} empty waits`),
+      t(`진행 결과가 없던 대기 직후 사용량은 ${n(task.afterIdleTokens)}토큰입니다. 재확인 간격을 늘리고 완료 또는 실패 시점에만 결과를 받으세요. 이 수치에는 캐시와 이후 작업도 포함됩니다.`,
+        `Usage after empty waits was ${n(task.afterIdleTokens)} tokens, including cache and subsequent work. Wait longer and report only completion or failure.`),
+    ]);
+    if (task.longInputs >= 5) reasons.push([
+      t(`긴 입력 ${n(task.longInputs)}회`, `${n(task.longInputs)} long inputs`),
+      t("20만 토큰 이상 입력이 반복됐습니다. 개발과 배포를 나누고 변경점과 실패한 테스트만 요약해서 새 세션을 시작하세요.", "Repeated inputs of 200k+ tokens. Separate development from release checks and carry a short handoff into a new session."),
+    ]);
     if (task.failures) reasons.push([
       t(`실패 ${n(task.errors)}회`, `${n(task.errors)} failures`),
       t("다시 시도하기 전에 경로와 오류 원인을 먼저 확인하세요.", "Check the failing command and path before retrying."),
@@ -123,7 +139,7 @@
 
   function taskRow(task, opened) {
     const row = node("details", "task");
-    const key = [task.key, task.provider, task.at, task.number, task.date].join("-");
+    const key = [task.session, task.key, task.provider, task.at, task.number, task.date].join("-");
     row.dataset.key = key;
     row.open = opened.has(key);
     const summary = node("summary");
@@ -150,9 +166,10 @@
       [t("출력", "Output"), task.output],
       [t("도구 호출", "Tool calls"), task.calls],
       [t("사용 기록", "Usage events"), task.events],
+      ...(task.waits ? [[t("빈 대기 / 대기", "Empty / all waits"), `${n(task.idle)} / ${n(task.waits)}`]] : []),
     ]) {
       const group = node("div");
-      group.append(node("dt", "", label), node("dd", "digits", n(value)));
+      group.append(node("dt", "", label), node("dd", "digits", typeof value === "number" ? n(value) : value));
       values.append(group);
     }
     body.append(values);
@@ -163,6 +180,7 @@
   }
 
   function clear(message) {
+    review.reset();
     last = "";
     $("project-summary").textContent = "";
     $("project-status").textContent = message;
@@ -196,18 +214,21 @@
     const active = document.activeElement.closest("[data-key]");
     const opened = new Set([...tasks.querySelectorAll("[open]")].map(el => el.dataset.key));
     const wasFocused = active && active.dataset.key;
-    const group = active && active.parentNode;
+    const focusList = active && list.contains(active);
+    const focusCheck = active?.type === "checkbox";
     $("project-status").hidden = true;
     $("workspace").hidden = false;
     heading(report);
     list.replaceChildren(...report.projects.map(item => folderRow(item, report)));
-    if (!report.projects.length) list.append(node("p", "empty", t("일치하는 폴더가 없습니다.", "No matching folders.")));
+    if (!report.projects.length) list.append(node("p", "empty", t("일치하는 항목이 없습니다.", "No matches.")));
     tasks.replaceChildren(...report.tasks.map(task => taskRow(task, opened)));
     if (!report.tasks.length) tasks.append(node("p", "empty", t("점검 기준에 해당하는 작업이 없습니다.", "No tasks reached the review thresholds.")));
     pages("project-pages","projectPage",report.matched,report.pageSize);
     pages("task-pages","taskPage",report.taskCount,report.pageSize);
-    if (group) {
-      const item = [...group.children].find(el => el.dataset.key === wasFocused);
+    review.sync();
+    if (active) {
+      const root = focusList ? list : tasks;
+      const item = [...root.querySelectorAll("[data-key]")].find(el => el.dataset.key === wasFocused && (el.type === "checkbox") === focusCheck);
       (item?.querySelector("summary") || item)?.focus({preventScroll:true});
     }
     last = signature;
@@ -275,6 +296,29 @@
     }
     load();
   }
+  function scopeLabels() {
+    for (const button of $("scope-picker").children) {
+      button.textContent = scopes[button.dataset.group][0];
+      button.setAttribute("aria-pressed",String(button.dataset.group === query.group));
+    }
+    $("scope-picker").setAttribute("aria-label",t("집계 단위","Group by"));
+    $("scope-hint").textContent = scope()[2];
+    const search = t(scope()[0] + " 검색","Search " + scope()[1]);
+    $("project-search").placeholder = search;
+    $("project-search").setAttribute("aria-label",search);
+    $("path-option").hidden = query.group === "session";
+  }
+  for (const button of $("scope-picker").children) {
+    button.onclick = () => {
+      if (button.dataset.group === query.group) return;
+      query.group = button.dataset.group;
+      query.search = $("project-search").value = "";
+      query.reveal = $("reveal-paths").checked = false;
+      scopeLabels();
+      reset();
+    };
+  }
+  scopeLabels();
   $("show-projects").onclick = () => showProjects(true);
   $("show-models").onclick = () => showProjects(false);
   $("period").onchange = (event) => { query.days = Number(event.target.value); reset(); };
@@ -303,7 +347,7 @@
   $("review-hint").textContent = t("작업을 펼쳐 점검 근거를 보세요. 표시된 토큰은 작업 전체 사용량입니다.",
     "Expand a task to see the evidence. Counts are total usage per task.");
   $("criteria").textContent = t(
-    "세션의 작업 폴더를 기준으로 집계합니다. Codex의 작업 시작과 Claude의 사용자 요청을 기준으로 구분하며 폴더나 날짜가 바뀌면 나눕니다. 시각은 한국 시간이며 번호는 세션 내 순서입니다. 폴더가 없으면 미분류로 표시합니다.\n같은 도구에 동일한 입력을 3회 이상 전달하거나, 실패가 2회 이상 기록되면 점검 후보로 표시합니다. 사용 기록이 5회 이상이고 캐시 읽기를 제외한 입력이 5만 토큰 이상이면서 출력의 20배 이상인 경우도 포함합니다. 필요한 반복이나 분석일 수 있으므로 실제 낭비량을 의미하지 않습니다.",
-    "Usage follows the working folder in the session. Codex turns and Claude user requests split at folder or date changes. Times use KST. Numbers follow session order. Missing folders are unassigned.\nReview flags indicate three or more identical calls to a tool, at least two recorded failures, or at least five usage events with 50,000 or more uncached input tokens and at least 20 times the output. These can be legitimate operations. The totals do not measure wasted tokens.");
+    "세션의 작업 폴더를 기준으로 집계합니다. Codex의 작업 시작과 Claude의 사용자 요청을 기준으로 구분하며 폴더나 날짜가 바뀌면 나눕니다. 시각은 한국 시간이며 번호는 세션 내 순서입니다. Codex의 빈 대기 응답이 3회 이상이거나 캐시 포함 20만 토큰 이상 입력이 5회 이상이면 점검 후보입니다. 폴더가 없으면 미분류로 표시합니다.\n같은 도구에 동일한 입력을 3회 이상 전달하거나, 실패가 2회 이상 기록되면 점검 후보로 표시합니다. 사용 기록이 5회 이상이고 캐시 읽기를 제외한 입력이 5만 토큰 이상이면서 출력의 20배 이상인 경우도 포함합니다. 필요한 반복이나 분석일 수 있으므로 실제 낭비량을 의미하지 않습니다.",
+    "Usage follows the working folder in the session. Codex turns and Claude user requests split at folder or date changes. Times use KST. Numbers follow session order. Three empty Codex waits or five inputs of 200k+ tokens including cache are flagged. Missing folders are unassigned.\nReview flags indicate three or more identical calls to a tool, at least two recorded failures, or at least five usage events with 50,000 or more uncached input tokens and at least 20 times the output. These can be legitimate operations. The totals do not measure wasted tokens.");
   window.usageProjects = {update, error};
 }());

@@ -111,6 +111,8 @@ async function main() {
         core: { invoke: async (command, args = {}) => {
           if (command === "taskbar_usage") return window.__mock;
           if (command === "project_usage") return window.__report(args.query);
+          if (command === "prepare_usage_review") return window.__draft(args.selection);
+          if (command === "request_usage_review") return window.__requestReview(args.id);
           if (command === "set_provider_hidden") {
             const next = hidden().filter((provider) => provider !== args.provider);
             if (args.hidden) next.push(args.provider);
