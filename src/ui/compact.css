@@ -167,6 +167,7 @@ h1 {
 
 .meter {
   --provider: var(--codex);
+  container-type: inline-size;
   position: relative;
   border: 1px solid var(--line);
   border-radius: 8px;
@@ -210,13 +211,40 @@ h1 {
 
 .meter-head {
   justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 3px 6px;
   margin-bottom: var(--compact-card-header-gap);
   font-weight: 650;
 }
 
+.today {
+  color: var(--muted);
+  font: 11px "Segoe UI", system-ui, sans-serif;
+  font-variant-numeric: tabular-nums;
+}
+
 .state {
   color: var(--muted);
-  font: 11px Consolas, "Cascadia Mono", monospace;
+  font: 11px "Segoe UI", system-ui, sans-serif;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.state::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  background: currentColor;
+  border-radius: 50%;
+}
+
+.approval-link {
+  color: var(--warn);
+  background: transparent;
+  padding: 2px 5px;
+  min-height: 20px;
+  font: 11px "Segoe UI", system-ui, sans-serif;
 }
 
 .state[data-state="live"] { color: var(--ok); }
@@ -267,7 +295,8 @@ h1 {
 .limit-line {
   display: flex;
   justify-content: space-between;
-  gap: 12px;
+  flex-wrap: wrap;
+  gap: 2px 5px;
   align-items: baseline;
   margin-bottom: var(--compact-limit-line-margin);
 }
@@ -304,6 +333,12 @@ h1 {
   gap: 6px;
 }
 
+.limit-name:has(.countdown:not(:empty)) .scope-visual { display: none; }
+.limit-line .countdown { font: 11px "Segoe UI", system-ui, sans-serif; }
+.limit-bar[data-expired="true"] .countdown { color: var(--warn); }
+.meter[data-old="true"] .bar-track span { opacity: .55; }
+.limit-line .limit-name > :first-child { color: var(--text); }
+
 .scope-visual {
   display: inline-flex;
   width: 30px;
@@ -332,13 +367,16 @@ h1 {
   display: flex;
   align-items: baseline;
   justify-content: flex-end;
-  gap: 8px;
+  gap: 6px;
+  margin-left: auto;
   min-width: 0;
 }
 
 .limit-values small {
   color: var(--muted);
-  font: 11px Consolas, "Cascadia Mono", monospace;
+  order: -1;
+  font: 11px "Segoe UI", system-ui, sans-serif;
+  font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
 
@@ -365,7 +403,32 @@ h1 {
 
 .stamp {
   flex: 0 0 auto;
-  opacity: 0.78;
+  font-variant-numeric: tabular-nums;
+}
+
+@container (max-width: 245px) {
+  .limit-line, .limit-name, .limit-values { gap: 3px; }
+  .limit-line span, .reset, .stamp { font: 11px "Segoe UI", system-ui, sans-serif; }
+  .limit-line strong { font-size: 16px; }
+  .meter-head { gap: 3px 4px; }
+  .meter-head:has(.today:not([hidden])) .state[data-state="live"],
+  .limit-line:has(.countdown:not(:empty)) .limit-values small {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  .meter-head:has(.state[data-state="live"]:not([hidden])) .today::before {
+    content: "";
+    display: inline-block;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--ok);
+    margin-right: 5px;
+    vertical-align: middle;
+  }
 }
 
 .provider-decision {

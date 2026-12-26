@@ -101,7 +101,8 @@ fn status_age_ms(status: Option<&Value>) -> Value {
         .and_then(Value::as_str)
         .and_then(crate::datetime::parse);
     captured
-        .map(|value| (crate::datetime::now_ms() - crate::datetime::millis(value)).max(0))
+        .map(|value| crate::datetime::now_ms() - crate::datetime::millis(value))
+        .filter(|age| *age >= 0)
         .map(Value::from)
         .unwrap_or(Value::Null)
 }
@@ -114,7 +115,13 @@ fn limits_by_type(status: Option<&Value>) -> Value {
     {
         for limit in limits {
             if let Some(kind) = limit.get("type").and_then(Value::as_str) {
-                result.insert(kind.to_string(), limit.clone());
+                let mut item = limit.clone();
+                item["resetAtMs"] = json!(
+                    status
+                        .and_then(collector::captured_ms)
+                        .and_then(|time| analytics::reset_at(limit, time))
+                );
+                result.insert(kind.to_string(), item);
             }
         }
     }
@@ -226,7 +233,10 @@ fn snapshot_value(app: &AppHandle) -> Value {
     let directory = data_dir();
     let codex = read_json(&directory.join("status.json"));
     let claude = read_json(&directory.join("claude-status.json"));
-    let analytics = read_json(&directory.join("analytics.json"));
+    let mut analytics = read_json(&directory.join("analytics.json"));
+    if let Some(report) = analytics.as_mut() {
+        analytics::expire_forecasts(report, crate::datetime::now_ms());
+    }
     let hidden = hidden_providers();
     let window = state.window.lock().expect("window state lock").clone();
     let refresh = state.refresh.lock().expect("refresh state lock").clone();

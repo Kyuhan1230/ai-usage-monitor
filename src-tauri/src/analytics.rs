@@ -276,30 +276,40 @@ fn provider_from_status(status: &Value) -> Option<&'static str> {
     }
 }
 
-fn samples(history: &[Value], provider: &str, kind: &str) -> Vec<Sample> {
+fn samples(history: &[Value], current: Option<&Value>, provider: &str, kind: &str) -> Vec<Sample> {
+    // The history log intentionally skips repeated percentages. A current
+    // reading anchors each series without duplicating rows on disk.
+    let sample = |status: &Value| {
+        let limit = status
+            .get("limits")?
+            .as_array()?
+            .iter()
+            .find(|limit| limit["type"] == kind)?;
+        let remaining = limit.get("remaining_percent")?.as_f64()?;
+        if !(0.0..=100.0).contains(&remaining) {
+            return None;
+        }
+        Some(Sample {
+            captured_ms: crate::collector::captured_ms(status)?,
+            remaining,
+            limit: limit.clone(),
+        })
+    };
+    let Some(latest) = current
+        .filter(|s| s["parse_status"] == "ok")
+        .and_then(sample)
+    else {
+        return Vec::new();
+    };
     let mut result = history
         .iter()
         .filter(|status| provider_from_status(status) == Some(provider))
-        .filter_map(|status| {
-            let captured_ms = crate::datetime::millis(crate::datetime::parse(
-                status.get("captured_at")?.as_str()?,
-            )?);
-            let limit = status
-                .get("limits")?
-                .as_array()?
-                .iter()
-                .find(|limit| limit.get("type").and_then(Value::as_str) == Some(kind))?
-                .clone();
-            let remaining = limit.get("remaining_percent")?.as_f64()?;
-            Some(Sample {
-                captured_ms,
-                remaining,
-                limit,
-            })
-        })
+        .filter_map(sample)
+        .filter(|item| item.captured_ms < latest.captured_ms)
         .collect::<Vec<_>>();
     result.sort_by_key(|sample| sample.captured_ms);
     result.dedup_by_key(|sample| sample.captured_ms);
+    result.push(latest);
     result
 }
 
@@ -345,20 +355,23 @@ fn aggregated_rates(samples: &[Sample], minimum_span_ms: i64) -> Vec<f64> {
     rates
 }
 
-fn reset_at(limit: &Value, now_ms: i64) -> Option<i64> {
+// Resolve a yearless provider timestamp relative to the sample, even when the
+// app next opens months later. Never roll an old reset into the current cycle.
+pub(crate) fn reset_at(limit: &Value, captured_ms: i64) -> Option<i64> {
     if let Some(epoch) = limit
         .get("resets_at")
         .and_then(Value::as_i64)
         .filter(|value| *value > 0)
     {
-        return epoch.checked_mul(1000);
+        let ms = epoch.checked_mul(1000)?;
+        return crate::datetime::from_millis(ms).map(|_| ms);
     }
     let text = limit.get("reset_text").and_then(Value::as_str)?;
     static PATTERN: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)resets?\s+(\d{1,2})/(\d{1,2})\s+(\d{1,2}):(\d{2})").unwrap()
     });
     let captures = PATTERN.captures(text)?;
-    let now = crate::datetime::from_millis(now_ms)?.checked_to_offset(crate::datetime::KST)?;
+    let now = crate::datetime::from_millis(captured_ms)?.checked_to_offset(crate::datetime::KST)?;
     let month = time::Month::try_from(captures.get(1)?.as_str().parse::<u8>().ok()?).ok()?;
     let day = captures.get(2)?.as_str().parse().ok()?;
     let hour = captures.get(3)?.as_str().parse().ok()?;
@@ -373,7 +386,7 @@ fn reset_at(limit: &Value, now_ms: i64) -> Option<i64> {
         ))
     };
     let first = candidate(now.year())?;
-    if first < now_ms - DAY_MS {
+    if first < captured_ms - DAY_MS {
         candidate(now.year() + 1)
     } else {
         Some(first)
@@ -393,6 +406,12 @@ fn analyze_limit(values: &[Sample], now_ms: i64) -> Value {
     }
     let cycle = current_cycle(values);
     let latest = cycle.last().expect("non-empty cycle");
+    let reset = reset_at(&latest.limit, latest.captured_ms);
+    if !(0..=STATUS_FRESHNESS_MS).contains(&(now_ms - latest.captured_ms))
+        || reset.is_some_and(|time| time <= now_ms)
+    {
+        return Value::Null;
+    }
     let elapsed_hours = if cycle.len() >= 2 {
         (latest.captured_ms - cycle[0].captured_ms) as f64 / HOUR_MS as f64
     } else {
@@ -441,7 +460,6 @@ fn analyze_limit(values: &[Sample], now_ms: i64) -> Value {
                 .saturating_add((latest.remaining / slow_rate * HOUR_MS as f64) as i64),
         ))
     });
-    let reset = reset_at(&latest.limit, now_ms);
     let forecast_status = match exhaustion_range.zip(reset) {
         Some(((_, latest), reset)) if latest < reset => "risk",
         Some(((earliest, _), reset)) if earliest >= reset => "safe",
@@ -894,6 +912,21 @@ fn recommendations(providers: &Value, costs: &Value, anomalies: &Value) -> Vec<V
         }
     }
     if result.is_empty() {
+        let has_forecast = ["codex", "claude"].iter().any(|&provider| {
+            providers[provider]["limits"]
+                .as_object()
+                .is_some_and(|limits| {
+                    limits
+                        .values()
+                        .any(|limit| limit["forecastStatus"] == "safe")
+                })
+        });
+        if !has_forecast {
+            return vec![json!({
+                "priority":"info", "provider":Value::Null, "reason":"pending",
+                "action":"잔여량 변화가 확인되면 고갈 시점을 계산할 수 있습니다"
+            })];
+        }
         return vec![json!({
             "priority": "ok", "provider": Value::Null, "reason": "healthy",
             "action": "현재 속도라면 다음 리셋까지 한도를 유지할 가능성이 큽니다. 작업량이 달라지면 다시 확인하세요."
@@ -906,7 +939,61 @@ fn recommendations(providers: &Value, costs: &Value, anomalies: &Value) -> Vec<V
         .collect()
 }
 
-pub fn build_analytics(history: &[Value], rows: &[UsageRow], now_ms: i64) -> Value {
+// The window can stay open across a reset without any new provider events.
+// Only expire the view. Never edit history or token totals on a read.
+pub(crate) fn expire_forecasts(report: &mut Value, now_ms: i64) {
+    let mut expired = Vec::new();
+    for provider in ["codex", "claude"] {
+        let Some(limits) = report
+            .get_mut("providers")
+            .and_then(|p| p.get_mut(provider))
+            .and_then(|p| p.get_mut("limits"))
+            .and_then(Value::as_object_mut)
+        else {
+            continue;
+        };
+        for (kind, analysis) in limits {
+            if analysis.is_null() {
+                continue;
+            }
+            let time = |key: &str| {
+                analysis
+                    .get(key)?
+                    .as_str()
+                    .and_then(crate::datetime::parse)
+                    .map(crate::datetime::millis)
+            };
+            let valid = time("sourceCapturedAt")
+                .is_some_and(|stamp| (0..=STATUS_FRESHNESS_MS).contains(&(now_ms - stamp)));
+            if !valid || time("resetAt").is_some_and(|t| t <= now_ms) {
+                *analysis = Value::Null;
+                expired.push((provider, kind.clone()));
+            }
+        }
+    }
+    if expired.is_empty() {
+        return;
+    }
+    if let Some(alerts) = report.get_mut("alerts").and_then(Value::as_array_mut) {
+        alerts.retain(|a| {
+            !expired
+                .iter()
+                .any(|(provider, kind)| a["provider"] == *provider && a["limitType"] == *kind)
+        });
+    }
+    report["recommendations"] = Value::Array(recommendations(
+        &report["providers"],
+        &report["costs"],
+        &report["anomalies"],
+    ));
+}
+
+pub fn build_analytics(
+    history: &[Value],
+    current: &[&Value],
+    rows: &[UsageRow],
+    now_ms: i64,
+) -> Value {
     let mut alerts = Vec::new();
     let mut provider_map = serde_json::Map::new();
     for provider in ["codex", "claude"] {
@@ -916,8 +1003,12 @@ pub fn build_analytics(history: &[Value], rows: &[UsageRow], now_ms: i64) -> Val
             &["five_hour", "seven_day"]
         };
         let mut limits = serde_json::Map::new();
+        let status = current
+            .iter()
+            .copied()
+            .find(|s| provider_from_status(s) == Some(provider));
         for kind in types {
-            let analysis = analyze_limit(&samples(history, provider, kind), now_ms);
+            let analysis = analyze_limit(&samples(history, status, provider, kind), now_ms);
             if !analysis.is_null() {
                 let remaining = analysis
                     .get("remainingPercent")
@@ -1042,6 +1133,47 @@ mod tests {
     }
 
     #[test]
+    fn current_readings_suppress_obsolete_alerts_without_adding_history() {
+        let now = 1_800_000_000_000_i64;
+        let old = json!({
+            "source":"codex_session","parse_status":"ok","captured_at":iso(now - HOUR_MS),
+            "limits":[{"type":"five_hour","remaining_percent":0},{"type":"weekly","remaining_percent":8}]
+        });
+        let live = json!({
+            "source":"codex_session","parse_status":"ok","captured_at":iso(now),
+            "limits":[{"type":"weekly","remaining_percent":8,"resets_at":(now+60_000)/1000}]
+        });
+        let history = [old];
+        let mut report = build_analytics(&history, &[&live], &[], now);
+        assert_eq!(report["alerts"].as_array().unwrap().len(), 1);
+        assert_eq!(report["alerts"][0]["limitType"], "weekly");
+        assert_eq!(report["historySampleCount"], 1);
+        assert_eq!(
+            report["providers"]["codex"]["limits"]["weekly"]["sourceCapturedAt"],
+            iso(now)
+        );
+        expire_forecasts(&mut report, now + 60_000);
+        assert_eq!(report["alerts"], json!([]));
+        assert!(report["providers"]["codex"]["limits"]["weekly"].is_null());
+        assert_eq!(report["historySampleCount"], 1);
+        assert_eq!(report["recommendations"][0]["reason"], "pending");
+        for (current, time) in [(&live, now + 60_000), (&history[0], now), (&live, now - 1)] {
+            let report = build_analytics(&history, &[current], &[], time);
+            assert_eq!(report["alerts"], json!([]));
+        }
+    }
+
+    #[test]
+    fn reset_in_january_is_resolved_against_the_december_capture() {
+        let limit = json!({"reset_text":"resets 01/01 00:15"});
+        let capture = crate::datetime::parse("2026-12-31T14:45:00Z").unwrap();
+        assert_eq!(
+            reset_at(&limit, crate::datetime::millis(capture)),
+            Some(crate::datetime::millis(capture) + 30 * 60_000)
+        );
+    }
+
+    #[test]
     fn decision_metrics_are_built_together() {
         let now_ms =
             crate::datetime::millis(crate::datetime::parse("2026-07-18T12:00:00Z").unwrap());
@@ -1083,7 +1215,7 @@ mod tests {
                 ..UsageRow::default()
             });
         }
-        let report = build_analytics(&history, &rows, now_ms);
+        let report = build_analytics(&history, &[&history[4], &history[5]], &rows, now_ms);
         assert_eq!(
             report["providers"]["codex"]["limits"]["five_hour"]["depletionRatePercentPerHour"],
             5.0
@@ -1214,7 +1346,7 @@ mod tests {
                 "resets_at": (now_ms + HOUR_MS) / 1000
             }]
         })];
-        let report = build_analytics(&history, &[], now_ms);
+        let report = build_analytics(&history, &[&history[0]], &[], now_ms);
         let alert = report["alerts"]
             .as_array()
             .unwrap()
@@ -1442,7 +1574,9 @@ mod tests {
 
     #[test]
     fn healthy_recommendation_has_no_provider() {
-        let actions = recommendations(&json!({}), &costs_with(0, 0), &json!({}));
+        let safe =
+            json!({"codex":{"limits":{"weekly":{"forecastStatus":"safe","remainingPercent":80}}}});
+        let actions = recommendations(&safe, &costs_with(0, 0), &json!({}));
         assert_eq!(actions.len(), 1);
         assert_eq!(actions[0]["reason"], "healthy");
         assert!(actions[0]["provider"].is_null());

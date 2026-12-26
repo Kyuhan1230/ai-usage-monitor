@@ -38,29 +38,38 @@
             </svg>
             <span class="provider-name">Codex</span>
           </span>
+          <span class="today" id="codex-today" title="오늘 사용한 토큰 (한국 시간)" hidden></span>
           <span class="state" id="codex-state">확인 중</span>
+          <button type="button" class="approval-link" id="codex-approval" hidden>설정에서 파일 확인</button>
         </div>
         <div class="auth-notice" id="codex-auth-notice" hidden aria-live="polite">
           <span id="codex-auth-notice-text"></span>
           <button type="button" class="auth-notice-action" id="codex-auth-notice-action">Setup에서 확인</button>
         </div>
         <div class="limit-bars">
-          <div class="limit-bar">
+          <div class="limit-bar" id="codex-five-hour-row" hidden>
             <div class="limit-line">
-              <span class="limit-name" data-scope="short"><span>5시간</span><span class="scope-visual" aria-hidden="true"><i></i></span></span>
+              <span class="limit-name" data-scope="short"><span>5시간</span><span class="scope-visual" aria-hidden="true"><i></i></span><span class="countdown" id="codex-five-hour-timer"></span></span>
               <span class="limit-values"><strong id="codex-five-hour">--</strong><small id="codex-five-hour-rate">속도 계산 전</small></span>
             </div>
             <div class="bar-track" id="codex-five-hour-bar" role="meter" aria-label="Codex 5시간 한도" aria-valuemin="0" aria-valuemax="100"><span></span></div>
           </div>
-          <div class="limit-bar">
+          <div class="limit-bar" id="codex-weekly-row" hidden>
             <div class="limit-line">
-              <span class="limit-name" data-scope="long"><span>주간</span><span class="scope-visual" aria-hidden="true"><i></i></span></span>
+              <span class="limit-name" data-scope="long"><span>주간</span><span class="scope-visual" aria-hidden="true"><i></i></span><span class="countdown" id="codex-weekly-timer"></span></span>
               <span class="limit-values"><strong id="codex-weekly">--</strong><small id="codex-weekly-rate">속도 계산 전</small></span>
             </div>
             <div class="bar-track" id="codex-weekly-bar" role="meter" aria-label="Codex 주간 한도" aria-valuemin="0" aria-valuemax="100"><span></span></div>
           </div>
+          <div class="limit-bar" id="codex-monthly-row" hidden>
+            <div class="limit-line">
+              <span class="limit-name" data-scope="long"><span>월간</span><span class="scope-visual" aria-hidden="true"><i></i></span><span class="countdown" id="codex-monthly-timer"></span></span>
+              <span class="limit-values"><strong id="codex-monthly">--</strong><small id="codex-monthly-rate">속도 계산 전</small></span>
+            </div>
+            <div class="bar-track" id="codex-monthly-bar" role="meter" aria-label="Codex 월간 한도" aria-valuemin="0" aria-valuemax="100"><span></span></div>
+          </div>
           <div class="limit-meta">
-            <span class="reset" id="codex-reset">서버가 값을 읽는 중</span>
+            <span class="reset" id="codex-reset">리셋 정보 없음</span>
             <span class="stamp" id="codex-stamp">마지막 갱신 확인 중</span>
           </div>
         </div>
@@ -79,29 +88,31 @@
             </svg>
             <span class="provider-name">Claude</span>
           </span>
+          <span class="today" id="claude-today" title="오늘 사용한 토큰 (한국 시간)" hidden></span>
           <span class="state" id="claude-state">확인 중</span>
+          <button type="button" class="approval-link" id="claude-approval" hidden>설정에서 파일 확인</button>
         </div>
         <div class="auth-notice" id="claude-auth-notice" hidden aria-live="polite">
           <span id="claude-auth-notice-text"></span>
           <button type="button" class="auth-notice-action" id="claude-auth-notice-action">Setup에서 확인</button>
         </div>
         <div class="limit-bars">
-          <div class="limit-bar">
+          <div class="limit-bar" id="claude-five-hour-row" hidden>
             <div class="limit-line">
-              <span class="limit-name" data-scope="short"><span>세션</span><span class="scope-visual" aria-hidden="true"><i></i></span></span>
+              <span class="limit-name" data-scope="short"><span>세션</span><span class="scope-visual" aria-hidden="true"><i></i></span><span class="countdown" id="claude-five-hour-timer"></span></span>
               <span class="limit-values"><strong id="claude-five-hour">--</strong><small id="claude-five-hour-rate">속도 계산 전</small></span>
             </div>
             <div class="bar-track" id="claude-five-hour-bar" role="meter" aria-label="Claude 세션 한도" aria-valuemin="0" aria-valuemax="100"><span></span></div>
           </div>
-          <div class="limit-bar">
+          <div class="limit-bar" id="claude-seven-day-row" hidden>
             <div class="limit-line">
-              <span class="limit-name" data-scope="long"><span>주간</span><span class="scope-visual" aria-hidden="true"><i></i></span></span>
+              <span class="limit-name" data-scope="long"><span>주간</span><span class="scope-visual" aria-hidden="true"><i></i></span><span class="countdown" id="claude-seven-day-timer"></span></span>
               <span class="limit-values"><strong id="claude-seven-day">--</strong><small id="claude-seven-day-rate">속도 계산 전</small></span>
             </div>
             <div class="bar-track" id="claude-seven-day-bar" role="meter" aria-label="Claude 주간 한도" aria-valuemin="0" aria-valuemax="100"><span></span></div>
           </div>
           <div class="limit-meta">
-            <span class="reset" id="claude-reset">hook 상태 확인 중</span>
+            <span class="reset" id="claude-reset">리셋 정보 없음</span>
             <span class="stamp" id="claude-stamp">마지막 갱신 확인 중</span>
           </div>
         </div>

@@ -26,7 +26,7 @@
   }
 
   function isFresh(ageMs, freshnessMs) {
-    return Number.isFinite(ageMs) && ageMs <= freshnessLimitMs(freshnessMs);
+    return Number.isFinite(ageMs) && ageMs >= 0 && ageMs <= freshnessLimitMs(freshnessMs);
   }
 
   function stateText({ connected, ageMs, staleText, captureState, freshnessMs }) {
@@ -42,5 +42,23 @@
     return isFresh(ageMs, freshnessMs) ? "최신" : staleText;
   }
 
-  return { freshnessLimitMs, isFresh, stateText };
+  function resetCountdown(resetMs, now) {
+    if (!Number.isFinite(resetMs)) return "";
+    const minutes = Math.ceil((resetMs - now) / 60000);
+    if (minutes <= 0) return "리셋 후 대기";
+    if (minutes < 60) return `${minutes}분 후 리셋`;
+    const hours = Math.floor(minutes / 60);
+    if (hours < 24) return `${hours}시간 ${minutes % 60}분 후 리셋`;
+    return `${Math.floor(hours / 24)}일 ${hours % 24}시간 후 리셋`;
+  }
+
+  function limitReading(limit, now) {
+    const percent = limit?.remaining_percent;
+    if (!Number.isInteger(percent) || percent < 0 || percent > 100) return null;
+    const resetMs = limit.resetAtMs;
+    const expired = Number.isFinite(resetMs) && resetMs <= now;
+    return { percent: expired ? null : percent, countdown: resetCountdown(resetMs, now), resetMs };
+  }
+
+  return { freshnessLimitMs, isFresh, stateText, limitReading };
 }));

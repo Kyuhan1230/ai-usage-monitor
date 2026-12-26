@@ -2,7 +2,7 @@
 
 // 백엔드 구현과 무관하게 동일한 snapshot 계약만 사용한다.
 
-const { stateText } = window.usageStatusHealth;
+const { stateText, isFresh, limitReading } = window.usageStatusHealth;
 const {
   activeProviders,
   providerDecisionCopy,
@@ -10,6 +10,7 @@ const {
   providerAuthNotice,
 } = window.usageProviderView;
 
+const limitTypes = { codex: ["five_hour", "weekly", "monthly"], claude: ["five_hour", "seven_day"] };
 const ids = [
   "meters",
   "no-provider",
@@ -19,33 +20,25 @@ const ids = [
   "show-claude",
   "provider-visibility-message",
   "codex-state",
+  "codex-today",
   "codex-auth-notice",
   "codex-auth-notice-text",
   "codex-auth-notice-action",
   "codex-decision",
   "codex-decision-status",
   "codex-decision-action",
-  "codex-five-hour",
-  "codex-five-hour-bar",
-  "codex-five-hour-rate",
-  "codex-weekly",
-  "codex-weekly-bar",
-  "codex-weekly-rate",
+  "codex-approval",
   "codex-reset",
   "codex-stamp",
   "claude-state",
+  "claude-today",
   "claude-auth-notice",
   "claude-auth-notice-text",
   "claude-auth-notice-action",
   "claude-decision",
   "claude-decision-status",
   "claude-decision-action",
-  "claude-five-hour",
-  "claude-five-hour-bar",
-  "claude-five-hour-rate",
-  "claude-seven-day",
-  "claude-seven-day-bar",
-  "claude-seven-day-rate",
+  "claude-approval",
   "claude-reset",
   "claude-stamp",
   "auto-refresh",
@@ -59,6 +52,13 @@ const ids = [
   "open-insights",
   "open-details",
 ];
+
+for (const [provider, types] of Object.entries(limitTypes)) {
+  for (const type of types) {
+    const id = provider + "-" + type.replace("_", "-");
+    ids.push(id, id + "-bar", id + "-rate", id + "-row", id + "-timer");
+  }
+}
 
 const el = Object.fromEntries(ids.map((id) => [id, document.getElementById(id)]));
 
@@ -75,92 +75,91 @@ function level(percent) {
   return "neutral";
 }
 
-function resetText(limit) {
-  if (!limit || typeof limit.reset_text !== "string" || !limit.reset_text) {
-    return "reset 정보 없음";
-  }
-  return normalizeResetText(limit.reset_text);
-}
-
-function firstResetText(...limits) {
-  const limit = limits.find((candidate) => (
-    candidate && typeof candidate.reset_text === "string" && candidate.reset_text
-  ));
-  return resetText(limit);
-}
-
-function normalizeResetText(value) {
-  const isoMatch = value.match(/^resets?\s+(\d{4})-(\d{2})-(\d{2})[ T](\d{1,2}):(\d{2})/i);
-  if (isoMatch) {
-    return `resets ${isoMatch[2]}/${isoMatch[3]} ${isoMatch[4].padStart(2, "0")}:${isoMatch[5]}`;
-  }
-
-  const shortMatch = value.match(/^resets?\s+(\d{1,2})\/(\d{1,2})\s+(\d{1,2}):(\d{2})/i);
-  if (shortMatch) {
-    return `resets ${shortMatch[1].padStart(2, "0")}/${shortMatch[2].padStart(2, "0")} ${shortMatch[3].padStart(2, "0")}:${shortMatch[4]}`;
-  }
-
-  return value;
-}
-
-function ageText(ageMs) {
-  if (!Number.isFinite(ageMs)) {
-    return "갱신 기록 없음";
-  }
+function ageText(state) {
+  const { ageMs, status } = state;
+  if (!Number.isFinite(ageMs)) return "갱신 기록 없음";
   const minutes = Math.floor(ageMs / 60000);
   if (minutes < 1) {
-    return "방금 갱신";
+    const stamp = Date.parse(status?.captured_at);
+    return Number.isFinite(stamp) ? `${clock.format(stamp)} 수신` : "방금 갱신";
   }
-  if (minutes < 60) {
-    return `${minutes}분 전 갱신`;
-  }
+  if (minutes < 60) return `${minutes}분 전 갱신`;
+  if (minutes >= 1440) return `${Math.floor(minutes / 1440)}일 전 갱신`;
   const hours = Math.floor(minutes / 60);
   const rest = minutes % 60;
   return rest ? `${hours}시간 ${rest}분 전 갱신` : `${hours}시간 전 갱신`;
 }
 
-function renderLimitBar(id, limit) {
-  const percent = limit && Number.isInteger(limit.remaining_percent) ? limit.remaining_percent : null;
-  el[id].textContent = percent === null ? "--" : `${percent}%`;
+const clock = new Intl.DateTimeFormat("en-GB", {
+  hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23",
+});
+const calendar = new Intl.DateTimeFormat("en-GB", {
+  month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+});
+const tokenFormat = new Intl.NumberFormat("en-US");
+const usageDay = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Seoul" });
+
+function renderToday(analytics, provider, now) {
+  const count = analytics?.providers?.[provider]?.comparison?.todayTokens;
+  const generated = Date.parse(analytics?.generatedAt);
+  const show = Number.isSafeInteger(count) && count > 0 && Number.isFinite(generated)
+    && usageDay.format(generated) === usageDay.format(now);
+  const label = el[`${provider}-today`];
+  label.hidden = !show;
+  label.textContent = show ? `오늘 ${tokenFormat.format(count)} 토큰` : "";
+}
+
+function nextReset(time) {
+  if (!Number.isFinite(time)) return "리셋 정보 없음";
+  const parts = Object.fromEntries(calendar.formatToParts(time).map(part => [part.type, part.value]));
+  return `리셋 ${parts.month}/${parts.day} ${parts.hour}:${parts.minute}`;
+}
+
+function renderLimitBar(id, reading) {
+  const row = el[`${id}-row`];
+  row.hidden = !reading;
+  if (!reading) return;
+  const { percent, countdown } = reading;
+  row.dataset.expired = String(percent === null);
+  el[`${id}-timer`].textContent = countdown;
+  el[id].textContent = percent === null ? "—" : `${percent}%`;
   el[id].dataset.level = level(percent);
   const bar = el[`${id}-bar`];
-  bar.style.setProperty("--pct", percent === null ? 0 : percent);
+  bar.hidden = percent === null;
+  bar.style.setProperty("--pct", percent ?? 0);
   if (percent === null) {
     bar.removeAttribute("aria-valuenow");
-    bar.setAttribute("aria-valuetext", "수집 중");
+    bar.removeAttribute("aria-valuetext");
   } else {
     bar.setAttribute("aria-valuenow", String(percent));
     bar.setAttribute("aria-valuetext", `${percent}% 남음`);
   }
 }
 
-function renderLimitRate(id, limit, stale) {
-  if (stale) {
-    el[id].textContent = "속도 갱신 필요";
-    return;
-  }
-  const rate = limit && limit.depletionRatePercentPerHour;
-  el[id].textContent = Number.isFinite(rate)
-    ? `시간당 ${rate}%p`
-    : "속도 계산 전";
+function renderLimitRate(id, limit, fresh) {
+  const rate = limit?.depletionRatePercentPerHour;
+  const show = fresh && Number.isFinite(rate);
+  el[id].hidden = !show;
+  el[id].textContent = show ? `시간당 ${rate}%p` : "";
 }
 
-function staleProviders(snapshot, providers) {
-  return new Set(providers.filter((provider) => {
-    const state = snapshot[provider];
-    const freshness = snapshot.capture[`${provider}FreshnessMs`];
-    return state.connected && Number.isFinite(state.ageMs) && state.ageMs > freshness;
-  }));
-}
-
-function renderProviderDecision(provider, analytics, stale) {
+function renderProviderDecision(provider, snapshot, current, needsApproval) {
   const container = el[`${provider}-decision`];
   const status = el[`${provider}-decision-status`];
   const action = el[`${provider}-decision-action`];
-  const copy = providerDecisionCopy(provider, analytics, stale.has(provider));
+  const copy = providerDecisionCopy(provider, snapshot.analytics, !current);
+  if (!current) {
+    copy.tone = "neutral";
+    copy.status = snapshot.monitoring?.enabled ? "새 사용량 대기 중" : "자동 갱신 꺼짐";
+    copy.action = !snapshot.monitoring?.enabled
+      ? "자동 갱신을 켜면 새 기록을 반영합니다."
+      : needsApproval
+        ? "세션 기록은 자동 반영됩니다. CLI 조회는 파일 확인이 필요합니다."
+        : "새 사용 기록이 도착하면 자동으로 반영됩니다.";
+  }
   container.dataset.tone = copy.tone;
-  status.textContent = copy.status;
-  action.textContent = copy.action;
+  if (status.textContent !== copy.status) status.textContent = copy.status;
+  if (action.textContent !== copy.action) action.textContent = copy.action;
 }
 
 // 인증 판정이 흔들려도 카드를 지우지 않는다. 대신 무엇을 확인하지 못했는지 카드 안에서 밝힌다.
@@ -177,21 +176,53 @@ function renderAuthNotice(snapshot, provider) {
 let savingAuto = false;
 let opacityTimer = null;
 
-function renderState(snapshot, provider) {
+function renderProvider(snapshot, provider, now) {
+  renderToday(snapshot.analytics, provider, now);
   const state = snapshot[provider];
-  const label = el[`${provider}-state`];
+  const limits = snapshot.analytics?.providers?.[provider]?.limits;
+  const freshnessMs = snapshot.capture[`${provider}FreshnessMs`];
+  const fresh = state.connected && isFresh(state.ageMs, freshnessMs);
+  let available = false;
+  let reset = Infinity;
+  for (const type of limitTypes[provider]) {
+    const id = `${provider}-${type.replace("_", "-")}`;
+    const reading = limitReading(state.limits[type], now);
+    renderLimitBar(id, reading);
+    if (!reading || reading.percent === null) {
+      el[`${id}-rate`].hidden = true;
+      continue;
+    }
+    if (Number.isFinite(reading.resetMs)) reset = Math.min(reset, reading.resetMs);
+    available = true;
+    renderLimitRate(`${id}-rate`, limits?.[type], fresh);
+  }
+  const current = fresh && available;
   const running = snapshot.refresh?.running?.includes(provider);
-  const failed = Boolean(snapshot.refresh?.errors?.[provider]);
+  const error = snapshot.refresh?.errors?.[provider];
+  const needsApproval = !running && !current && error === "cli_approval_required";
+  const label = el[`${provider}-state`];
+  label.hidden = needsApproval;
+  el[`${provider}-approval`].hidden = !needsApproval;
+  document.querySelector(`[data-tool="${provider}"]`).dataset.old = String(!current);
   const text = stateText({
-    connected: state.connected,
-    ageMs: state.ageMs,
-    staleText: "오래됨",
-    captureState: state.status?.capture?.state,
-    freshnessMs: snapshot.capture[`${provider}FreshnessMs`],
+    connected: state.connected, ageMs: state.ageMs, staleText: "오래됨",
+    captureState: state.status?.capture?.state, freshnessMs,
   });
-  label.dataset.state = running ? "running" : failed ? "failed" : text === "최신" ? "live" : "idle";
-  const approval = snapshot.refresh?.errors?.[provider] === "cli_approval_required";
-  label.textContent = running ? "갱신 중" : approval ? "설정에서 파일 확인" : failed ? "갱신 실패" : text;
+  if (running) {
+    label.dataset.state = "running";
+    label.textContent = "갱신 중";
+  } else if (current) {
+    const source = state.status?.source;
+    label.dataset.state = "live";
+    label.textContent = source === "codex_session" || source === "claude_statusline_hook"
+      ? "세션 수신" : text;
+  } else {
+    label.dataset.state = error ? "failed" : "idle";
+    label.textContent = error ? "갱신 실패" : !available ? "수신 대기" : text;
+  }
+  el[`${provider}-reset`].textContent = nextReset(reset);
+  el[`${provider}-stamp`].textContent = ageText(state);
+  renderProviderDecision(provider, snapshot, current, needsApproval);
 }
 
 function render(snapshot) {
@@ -227,42 +258,8 @@ function render(snapshot) {
   // 열 수는 표시 대상 공급자 수에서 파생한다. 한쪽이 빈 2열 그리드를 남기지 않는다.
   el.meters.dataset.providerCount = String(providers.length);
 
-  const codexFiveHour = snapshot.codex.limits.five_hour;
-  const codexWeekly = snapshot.codex.limits.weekly;
-  const codexLimit = codexFiveHour || codexWeekly || snapshot.codex.limits.monthly;
-  const claudeFiveHour = snapshot.claude.limits.five_hour;
-  const claudeSevenDay = snapshot.claude.limits.seven_day;
-  const claudeLimit = claudeFiveHour || claudeSevenDay;
-  const analytics = snapshot.analytics;
-  const stale = staleProviders(snapshot, providers);
-  const codexAnalytics = analytics && analytics.providers && analytics.providers.codex
-    ? analytics.providers.codex.limits
-    : {};
-  const claudeAnalytics = analytics && analytics.providers && analytics.providers.claude
-    ? analytics.providers.claude.limits
-    : {};
-
-  if (hasCodex) {
-    renderLimitBar("codex-five-hour", codexFiveHour);
-    renderLimitBar("codex-weekly", codexWeekly);
-    renderLimitRate("codex-five-hour-rate", codexAnalytics.five_hour, stale.has("codex"));
-    renderLimitRate("codex-weekly-rate", codexAnalytics.weekly, stale.has("codex"));
-    renderState(snapshot, "codex");
-    el["codex-reset"].textContent = resetText(codexLimit);
-    el["codex-stamp"].textContent = ageText(snapshot.codex.ageMs);
-    renderProviderDecision("codex", analytics, stale);
-  }
-
-  if (hasClaude) {
-    renderLimitBar("claude-five-hour", claudeFiveHour);
-    renderLimitBar("claude-seven-day", claudeSevenDay);
-    renderLimitRate("claude-five-hour-rate", claudeAnalytics.five_hour, stale.has("claude"));
-    renderLimitRate("claude-seven-day-rate", claudeAnalytics.seven_day, stale.has("claude"));
-    renderState(snapshot, "claude");
-    el["claude-reset"].textContent = firstResetText(claudeLimit, claudeSevenDay, claudeFiveHour);
-    el["claude-stamp"].textContent = ageText(snapshot.claude.ageMs);
-    renderProviderDecision("claude", analytics, stale);
-  }
+  const now = Date.now();
+  for (const provider of providers) renderProvider(snapshot, provider, now);
   el["always-on-top"].checked = Boolean(snapshot.window.alwaysOnTop);
   if (!opacityTimer) el.opacity.value = Math.round((snapshot.window.opacity || 0.96) * 100);
 }
@@ -343,6 +340,7 @@ el["claude-auth-notice-action"].addEventListener("click", () => window.usageApp.
 el["open-insights"].addEventListener("click", () => window.usageApp.openInsights());
 el["open-details"].addEventListener("click", () => window.usageApp.openDetails());
 for (const provider of ["codex", "claude"]) {
+  el[provider + "-approval"].addEventListener("click", () => window.usageApp.openSetup());
   const decision = el[`${provider}-decision`];
   decision.addEventListener("click", () => window.usageApp.openInsights(provider));
   decision.addEventListener("keydown", (event) => {

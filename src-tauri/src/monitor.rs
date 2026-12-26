@@ -207,7 +207,12 @@ fn rebuild(app: &AppHandle, index: &UsageIndex, tracks: &[Track; 2]) {
                     .any(|p| visible(p) && source.contains(p.name()))
             })
     });
-    let report = build_analytics(&history, &rows, crate::datetime::now_ms());
+    let current = tracks
+        .iter()
+        .filter(|track| track.visible)
+        .filter_map(|track| track.status.as_ref())
+        .collect::<Vec<_>>();
+    let report = build_analytics(&history, &current, &rows, crate::datetime::now_ms());
     if write_json(&directory.join("analytics.json"), &report).is_ok() {
         notify_alerts(app, &report);
     }

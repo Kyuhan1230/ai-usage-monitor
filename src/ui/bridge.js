@@ -19,7 +19,7 @@ function openInsights(provider = null) {
 
 // Events are invalidations only. Read the local snapshot once for a burst of events,
 // and discard any response superseded while the IPC call was in flight.
-function watchUsage(render, { button, onError, interval = 0, initial = true } = {}) {
+function watchUsage(render, { button, onError, interval = 30000, initial = true } = {}) {
   let pending = null;
   let dirty = false;
   let collecting = false;
@@ -64,6 +64,8 @@ function watchUsage(render, { button, onError, interval = 0, initial = true } = 
     .then(() => { if (initial) read(); });
   window.addEventListener("focus", visibleRead);
   document.addEventListener("visibilitychange", visibleRead);
+  // Repair a missed notification on any visible page. This only reads the
+  // local snapshot and never starts a provider command or an auth probe.
   if (interval) setInterval(visibleRead, interval);
   button?.addEventListener("click", async () => {
     if (button.disabled || collecting) return;
