@@ -99,6 +99,8 @@ See [PRIVACY.md](docs/PRIVACY.md) for the complete data and network inventory.
 
 ## Screens
 
+Open **Projects** in the compact view to compare working folders over time and inspect tasks. Attribution follows the session working directory. Unknown directories remain unassigned. Expand a task for evidence of repeated tool inputs, recorded errors or large uncached inputs. Flags are review prompts. Token counts cover the whole task. Project data stays in memory and parent paths are hidden by default.
+
 Use the checkboxes at the top of the compact view to show Codex, Claude, or both. Hiding a tool keeps its login and history; it also excludes the tool from the app's display and refreshes until it is shown again.
 
 Turn on **Auto-refresh** in the compact window or Setup. The app watches for local session changes, reads recent Codex quota events and follows Claude statusLine updates. The compact window, Insights, token details, taskbar and tray update together. **Refresh** still requests a fresh reading manually. Turning off automatic checks stops session monitoring and automatic CLI requests. An installed Claude statusLine hook can still deliver updates.

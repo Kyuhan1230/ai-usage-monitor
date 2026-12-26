@@ -86,6 +86,7 @@ function watchUsage(render, { button, onError, interval = 30000, initial = true 
 window.usageApp = {
   watchUsage,
   snapshot: () => invoke("snapshot"),
+  projectUsage: (query) => invoke("project_usage", { query }),
   refreshSnapshot: () => invoke("refresh_snapshot"),
   setupSnapshot: () => invoke("setup_snapshot"),
   refreshSetupSnapshot: () => invoke("refresh_setup_snapshot"),

@@ -27,6 +27,8 @@ function renderRows() {
     ? allRows
     : allRows.filter((row) => row.provider === selectedProvider);
   const fragment = document.createDocumentFragment();
+  const total = rows.reduce((n, row) => n + Number(row.totalTokens || 0), 0);
+  document.getElementById("summary").textContent = `${rows.length}개 날짜·모델 행 · ${formatNumber(total)} tokens · 최대 500행`;
   for (const row of rows) {
     const tableRow = document.createElement("tr");
     const cost = Number.isFinite(row.estimatedUsd) ? `$${row.estimatedUsd.toFixed(4)}` : "--";
@@ -67,11 +69,13 @@ function renderFilters(snapshot) {
     button.className = `filter${provider === selectedProvider ? " is-active" : ""}`;
     button.type = "button";
     button.dataset.provider = provider;
+    button.setAttribute("aria-pressed", String(provider === selectedProvider));
     button.textContent = provider === "all" ? "전체" : PROVIDER_LABELS[provider];
     button.addEventListener("click", () => {
       selectedProvider = provider;
       renderFilters(snapshot);
       renderRows();
+      window.usageProjects.update(selectedProvider, snapshot);
     });
     toolbar.appendChild(button);
   }
@@ -84,19 +88,20 @@ function render(snapshot) {
     ? analytics.usage.rows.filter((row) => providers.includes(row.provider))
     : [];
   const signature = JSON.stringify([providers, rows]);
-  if (signature === lastRows) return;
-  lastRows = signature;
-  allRows = rows;
-  const totalTokens = allRows.reduce((total, row) => total + Number(row.totalTokens || 0), 0);
-  document.getElementById("summary").textContent = `${allRows.length}개 날짜·모델 행 · ${formatNumber(totalTokens)} tokens · 최대 500행`;
-  renderFilters(snapshot);
-  renderRows();
+  if (signature !== lastRows) {
+    lastRows = signature;
+    allRows = rows;
+    renderFilters(snapshot);
+    renderRows();
+  }
+  window.usageProjects.update(selectedProvider, snapshot);
 }
 
 window.usageApp.watchUsage(render, {
   button: document.getElementById("refresh"),
   onError() {
     lastRows = "";
+    window.usageProjects.error();
     document.getElementById("summary").textContent = "사용량을 갱신하지 못했습니다.";
   },
 });

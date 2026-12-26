@@ -1,3 +1,4 @@
+use crate::projects::{Books, Log};
 use crate::storage::{home_dir, replace_file};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -5,6 +6,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
@@ -63,6 +65,8 @@ struct CacheEntry {
     generation: u64,
     #[serde(skip)]
     cursor: Option<Cursor>,
+    #[serde(skip)]
+    log: Option<Arc<Log>>,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -91,7 +95,6 @@ pub struct Scan {
 // Only the parser's aggregate state survives an append. No session text is cached.
 struct Cursor {
     model: String,
-    has_events: bool,
     created: Option<SystemTime>,
     boundary: [u8; 32],
 }
@@ -225,44 +228,51 @@ fn model_id(model: &str) -> &str {
     }
 }
 
+struct Parsed {
+    rows: Vec<UsageRow>,
+    log: Log,
+    cursor: Option<Cursor>,
+}
+
 fn parse_codex(
     mut file: fs::File,
     file_path: &Path,
     metadata: &fs::Metadata,
     previous: Option<&CacheEntry>,
     scan: &mut Scan,
-) -> std::io::Result<(Vec<UsageRow>, Option<Cursor>)> {
+) -> std::io::Result<Parsed> {
     let created = metadata.created().ok();
     let end_hash = boundary(&mut file, metadata.len())?;
     let mut rows = Vec::new();
     let mut model = "unknown".to_string();
     let mut last_total = None;
+    let mut log = Log::default();
     let mut offset = 0;
     if let Some(entry) = previous
         && entry.size < metadata.len()
         && let Some(cursor) = &entry.cursor
+        && let Some(prior) = &entry.log
         && cursor.created == created
         && cursor.boundary == boundary(&mut file, entry.size)?
     {
         offset = entry.size;
         model.clone_from(&cursor.model);
-        if cursor.has_events {
-            rows.clone_from(&entry.rows);
-        } else {
-            last_total = entry.rows.first().cloned();
-        }
+        rows.clone_from(&entry.rows);
+        log.clone_from(prior);
     }
     file.seek(SeekFrom::Start(offset))?;
     let complete = visit_records(file, metadata.len() - offset, |record| {
+        log.codex(&record);
         if let Some(next_model) = codex_model(&record) {
             model = model_id(next_model).to_string();
         }
         if let Some(usage) = codex_usage(&record, "last_token_usage") {
-            rows.push(codex_row(
-                codex_date(&record, file_path),
-                model.clone(),
-                usage,
-            ));
+            if !log.duplicate(&record["payload"]["info"]) {
+                let row = codex_row(codex_date(&record, file_path), model.clone(), usage);
+                let slot = log.slot(&row, &record);
+                log.credit(slot, &row);
+                rows.push(row);
+            }
         } else if rows.is_empty()
             && let Some(total) = codex_usage(&record, "total_token_usage")
         {
@@ -278,17 +288,25 @@ fn parse_codex(
             scan.limits = Some(status);
         }
     })?;
-    let has_events = !rows.is_empty();
-    if !has_events {
-        rows.extend(last_total);
+    // A cumulative-only record cannot identify individual turns. Read it
+    // again if later events arrive rather than adding it to those events.
+    let cumulative_only = rows.is_empty() && last_total.is_some();
+    if cumulative_only && let Some(total) = last_total {
+        log = Log::default();
+        let slot = log.slot(&total, &Value::Null);
+        log.credit(slot, &total);
+        rows.push(total);
     }
-    let cursor = complete.then_some(Cursor {
+    let cursor = (complete && !cumulative_only).then_some(Cursor {
         model,
-        has_events,
         created,
         boundary: end_hash,
     });
-    Ok((merge_rows(rows), cursor))
+    Ok(Parsed {
+        rows: merge_rows(rows),
+        cursor,
+        log,
+    })
 }
 
 fn claude_row(date: String, model: String, usage: &Value) -> UsageRow {
@@ -313,11 +331,13 @@ fn claude_row(date: String, model: String, usage: &Value) -> UsageRow {
     }
 }
 
-fn parse_claude(file: fs::File, size: u64) -> std::io::Result<Vec<UsageRow>> {
-    let mut rows = HashMap::<String, UsageRow>::new();
+fn parse_claude(file: fs::File, size: u64) -> std::io::Result<Parsed> {
+    let mut rows = HashMap::<String, (UsageRow, usize)>::new();
+    let mut log = Log::default();
     let mut model = "unknown".to_string();
     let mut missing_id = 0_u64;
     visit_records(file, size, |record| {
+        log.claude(&record);
         if record.get("type").and_then(Value::as_str) != Some("assistant") {
             return;
         }
@@ -338,16 +358,26 @@ fn parse_claude(file: fs::File, size: u64) -> std::io::Result<Vec<UsageRow>> {
                 missing_id += 1;
                 format!("__missing_id__:{missing_id}")
             });
-        rows.insert(
-            identifier,
-            claude_row(
-                kst_date(record.get("timestamp").and_then(Value::as_str), "unknown"),
-                model.clone(),
-                usage,
-            ),
+        let row = claude_row(
+            kst_date(record.get("timestamp").and_then(Value::as_str), "unknown"),
+            model.clone(),
+            usage,
         );
+        let slot = log.slot(&row, &record);
+        rows.insert(identifier, (row, slot));
     })?;
-    Ok(merge_rows(rows.into_values().collect()))
+    let rows = rows
+        .into_values()
+        .map(|(row, slot)| {
+            log.credit(slot, &row);
+            row
+        })
+        .collect();
+    Ok(Parsed {
+        rows: merge_rows(rows),
+        log,
+        cursor: None,
+    })
 }
 
 fn merge_rows(rows: Vec<UsageRow>) -> Vec<UsageRow> {
@@ -412,6 +442,22 @@ impl UsageIndex {
         &self.rows[provider as usize]
     }
 
+    pub fn books(&self, visible: impl Fn(Provider) -> bool) -> Books {
+        Books {
+            logs: Provider::ALL.map(|provider| {
+                if !visible(provider) {
+                    return Vec::new();
+                }
+                self.cache
+                    .files
+                    .values()
+                    .filter(|e| e.provider == provider.name() && !e.rows.is_empty())
+                    .filter_map(|e| e.log.clone())
+                    .collect()
+            }),
+        }
+    }
+
     // NTFS can defer directory notifications and directory-entry lengths while
     // a session writer has the file open. Probe just the latest known writer.
     pub fn latest_changed(&self, provider: Provider) -> bool {
@@ -437,6 +483,7 @@ impl UsageIndex {
         self.generation += 1;
         let mut pending = vec![root.to_path_buf()];
         let mut complete = true;
+        let mut projects_changed = false;
         let recent = SystemTime::now() - Duration::from_secs(3600);
         let mut newest = None;
         while let Some(directory) = pending.pop() {
@@ -491,9 +538,12 @@ impl UsageIndex {
                     .files
                     .get_mut(key.as_ref())
                     .filter(|entry| entry.provider == name);
+                let unchanged = previous.as_deref().is_some_and(|entry| {
+                    entry.modified_ms == modified_ms && entry.size == meta.len()
+                });
                 if let Some(entry) = previous.as_deref_mut()
-                    && entry.modified_ms == modified_ms
-                    && entry.size == meta.len()
+                    && unchanged
+                    && (entry.log.is_some() || entry.rows.is_empty())
                 {
                     entry.generation = self.generation;
                     continue;
@@ -502,13 +552,18 @@ impl UsageIndex {
                     Provider::Codex => {
                         parse_codex(file, &path, &meta, previous.as_deref(), &mut scan)
                     }
-                    Provider::Claude => parse_claude(file, meta.len()).map(|rows| (rows, None)),
+                    Provider::Claude => parse_claude(file, meta.len()),
                 });
-                let Ok((rows, cursor)) = parsed else {
+                let Ok(Parsed { rows, log, cursor }) = parsed else {
                     complete = false;
                     continue;
                 };
-                scan.activity = true;
+                scan.activity |= !unchanged;
+                projects_changed |= !unchanged
+                    && !log
+                        .matches_tasks(previous.as_deref().and_then(|entry| entry.log.as_deref()));
+                // Hydration may also correct older cached totals.
+                self.dirty |= unchanged && previous.as_deref().is_some_and(|e| e.rows != rows);
                 self.cache.files.insert(
                     key.into_owned(),
                     CacheEntry {
@@ -517,6 +572,8 @@ impl UsageIndex {
                         size: meta.len(),
                         rows,
                         cursor,
+                        log: (!log.is_empty() || provider == Provider::Codex)
+                            .then(|| Arc::new(log)),
                         generation: self.generation,
                     },
                 );
@@ -540,7 +597,9 @@ impl UsageIndex {
                     .flat_map(|entry| entry.rows.iter().cloned())
                     .collect(),
             );
-            scan.changed &= self.rows[idx] != rows;
+            // Tool failures and a directory change can affect a task even
+            // when the date/model totals have not changed.
+            scan.changed &= projects_changed || self.rows[idx] != rows;
             self.rows[idx] = rows;
             self.loaded[idx] = true;
         }
