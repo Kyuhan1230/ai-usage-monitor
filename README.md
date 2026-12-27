@@ -5,12 +5,13 @@
 <h1 align="center">Codex Claude Usage</h1>
 
 <p align="center">
-  <strong>See your Codex and Claude limits in the Windows taskbar and choose which tools appear in a compact window.</strong><br>
-  View remaining quota and reset times at a glance. With enough local history, see whether your limit may run out before it resets.
+  <strong>Check Codex and Claude limits in the Windows taskbar. Find repeated work and spend fewer tokens on the next task.</strong><br>
+  See which project, session or working folder used the tokens. Copy a suggestion to try in your next request.
 </p>
 
 <p align="center">
   <a href="https://github.com/Kyuhan1230/ai-usage-monitor/releases/latest/download/Codex-Claude-Usage-Setup.exe"><strong>Download for Windows</strong></a>
+  · <a href="#how-to-use-fewer-tokens">Reduce token use</a>
   · <a href="docs/README.ko.md">한국어 문서</a>
   · <a href="docs/CODEX_USAGE_LIMIT_WINDOWS.md">Codex usage-limit guide</a>
   · <a href="#installation-and-trust">Installation & trust</a>
@@ -26,23 +27,51 @@
 </p>
 
 <p align="center">
-  <img src="docs/images/demo.gif" alt="Codex Claude Usage showing remaining limits, an exhaustion forecast, a usage spike, and an action recommendation" width="900">
+  <img src="docs/images/compact-en.png" alt="Compact window with Codex and Claude quotas, reset times and the Save tokens button" width="448">
 </p>
 
-<p align="center">
-  <a href="docs/images/walkthrough-45s.mp4">Watch the 45-second walkthrough</a>
-</p>
+## How to use fewer tokens
 
-Codex already provides `/usage`, `/status`, and `/statusline` for checking limits inside the terminal. Use those official commands if occasional checks are enough.
+Open **Save tokens** in the compact window. The app checks the last seven days of local records by default. Viewing suggestions and copying an instruction use **zero model tokens**.
 
-This app is for heavy Windows users of **Codex CLI**, **Claude Code**, or both who want to know:
+![Sample showing 100 million tokens, eight empty waits in one task and the instruction to copy](docs/images/save-tokens-en.png)
 
-- How much quota remains, and when does it reset?
-- Can I keep both providers visible outside the active terminal?
-- If the recent pace continues, could the limit run out before reset?
-- Is today's usage unusually high compared with my own recent history?
+### Where did 100 million tokens go?
 
-The app processes usage locally. There is no developer-operated analytics server, advertising, or remote usage telemetry.
+In this sample, **90 million** tokens came from cache reads, **8 million** from fresh input and **2 million** from output. The 90% figure is the share of all tokens read from cache. To find an opportunity to save, look at what the tool did during a task.
+
+1. **Find one habit to change.** Under **Empty waits**, the count is one task. The evidence shows that this task checked for a result eight times without getting new output. Select the folder and timestamp to open that task in its session.
+2. **Check the context.** If the build could safely run unattended, choose **Save → Empty waits → Copy instruction**. Paste the sentence into your next build request.
+
+   > Wait for builds and tests to finish. Avoid polling. Inspect only failed steps and relevant logs.
+
+3. **Compare similar work.** Expand both tasks in **Session**. Compare **Empty / all waits** and **Uncached input**. If the same tests pass and fresh input drops from 80,000 to 52,000 tokens, the second build used 28,000 fewer fresh input tokens (35%). That example compares two builds. The app cannot predict how much a change will save.
+
+### What to try for each signal
+
+| Signal in one task | What triggered it | Change your next request |
+| --- | --- | --- |
+| Empty waits | At least 3 Codex waits returned no new output while the command was still running | Wait for completion or failure. Check once if the job exceeds its expected duration. |
+| Repeated calls | The same tool received identical input at least 3 times | Reuse the last result while the file or command inputs are unchanged. |
+| Repeated failures | At least 2 failures were recorded | Check whether they have the same cause. Fix the first error and rerun the affected check. |
+| Heavy fresh input | At least 5 usage events, 50,000 or more fresh input tokens, and at least 20 times as much fresh input as output | Start with the diff and 20 lines around the error. Widen the search if needed. |
+| Long context | At least 5 Codex inputs reached 200,000 tokens each, including cache reads | Ask the current chat for a five-line handoff. Start a new chat with the goal, changed files, test results and remaining work. |
+
+One task can trigger several signals. Its token count covers the whole task, including necessary work. Tokens after a wait can include cached input and later work. The chart does not measure avoidable cost. If no task crosses a threshold, the app says **No strong signals**.
+
+### Find the project, session or folder
+
+- **Project** groups sessions by their starting folder. Use it to find where most tokens went.
+- **Session** shows one conversation log at a time. Expand a task to see its usage and the reason it was flagged.
+- **Directory** groups work by the folder recorded when each task ran. If a session started in `shop` and later ran a task in `shop/api`, that task appears under the `shop` project and the `shop/api` directory. The app cannot infer which files were edited. Missing folders appear as **Unassigned**.
+
+These are three views of the same usage. Compare them over the same period and avoid adding their totals. Periods use Korean time (KST). Parent paths are hidden by default.
+
+### Get a second opinion from Codex
+
+Check up to five entries in one view and choose **Review selection**. You can stop here and use the local suggestions for free. Open **Inspect the Codex request** to read the text. **Copy request** puts it on the clipboard.
+
+**Ask Codex** can use quota. After Windows confirmation, the approved Codex CLI sends numbered group totals and short signals, including any Claude entries you selected. Folder names, file paths, conversations and raw commands are excluded. The same window can reuse the last answer for ten minutes if the selection and data match. [Privacy details](docs/PRIVACY.md)
 
 ## Guides
 
@@ -65,7 +94,7 @@ The app processes usage locally. There is no developer-operated analytics server
 1. Download `Codex-Claude-Usage-Setup-<version>.exe` from the [latest GitHub Release](https://github.com/Kyuhan1230/ai-usage-monitor/releases/latest).
 2. Compare its SHA-256 digest with the digest shown on the Release page.
 3. Run the installer. The first launch opens Setup, where either Codex CLI or Claude Code is enough to begin.
-4. In Setup, verify the suggested local path or enter the full path to a trusted `codex.exe` or `claude.exe`. Select **Review file** and check the path and SHA-256 in the Windows confirmation dialog. Repeat this after a CLI binary changes. The first upgrade to 1.2.18 also requires this step.
+4. In Setup, verify the suggested local path or enter the full path to a trusted `codex.exe` or `claude.exe`. Select **Review file** and check the path and SHA-256 in the Windows confirmation dialog. Repeat this after the CLI binary changes.
 5. Sign in through the tool's own CLI, then select **Check status again → Finish setup**.
 
 > [!WARNING]
@@ -73,7 +102,7 @@ The app processes usage locally. There is no developer-operated analytics server
 
 From 1.2.18 onward, the updater requires the signed version to match the announced version and checks the exact GitHub installer URL before downloading. That protects update integrity, but it does not create a trusted Windows publisher identity.
 
-Before running an unsigned beta:
+Before running the installer, check its source and integrity.
 
 - Download only from this repository's [GitHub Releases](https://github.com/Kyuhan1230/ai-usage-monitor/releases).
 - Verify the SHA-256 digest published by GitHub and repeated in the release notes.
@@ -88,43 +117,31 @@ The project currently publishes an NSIS installer, not a portable ZIP.
 
 - Reads quota numbers through installed, already authenticated CLIs.
 - Reads new token counts from local Codex and Claude session JSONL files.
-- Does **not** store authentication tokens, browser cookies, prompts, or response text.
+- Keeps authentication tokens, cookies and conversation text out of the usage records. Local suggestions run on your PC. Only a confirmed **Ask Codex** review sends the previewed metrics through the approved CLI.
 - Stores status, settings, history, and derived analytics under `~/.codex-usage-wrapper`.
 - Opens no local HTTP server or listening port.
 - **Auto-refresh** follows local changes. With automatic checks enabled, visible and approved Codex runs every three minutes. Claude checks run as needed at least five minutes apart.
-- **Today’s tokens** in the compact window follow local usage even when the quota percentage stays the same. Totals use the Korean calendar day (KST). Each reported limit shows a countdown when the provider supplies a reset time.
+- **Today’s tokens** in the compact window follow local usage even when the quota percentage stays the same. Totals use the Korean calendar day (KST). Expand a provider to see the last reading and today’s token count. Reset times appear when the provider supplies them.
 - Contacts GitHub Releases to check for updates. Provider network requests are made by the respective CLIs.
 
 See [PRIVACY.md](docs/PRIVACY.md) for the complete data and network inventory.
 
 ## Screens
 
-Choose **Save tokens** to see the last seven days of usage and the first issue to check. This view runs on your PC without model calls. The copy button copies a short, fixed instruction you can paste into your next request. It never edits a project or sends a message. The chart separates fresh input, output and cache reads. The shares describe usage and do not predict costs or savings.
+Open **More (⋯)** to choose Codex, Claude or both. Hidden tools keep their login and history. The app skips them during automatic checks.
 
-Choose **Projects** in the details window to compare working folders over time and inspect tasks. Attribution follows the session working directory. Unknown directories remain unassigned. Expand a task for evidence of repeated tool inputs, recorded errors or large uncached inputs. Flags are review prompts. Token counts cover the whole task. Project data stays in memory and parent paths are hidden by default.
+Enable **More → Auto-refresh** to follow local session changes. The summary, taskbar and tray update when new records arrive. A quota can stay at the same percentage even as token counts rise. **Last known** means the displayed quota comes from an earlier reading. Expand the provider to check its timestamp. Use **More → Refresh** for a manual check.
 
-Switch between **Project** (initial folder), **Session** (one local conversation log) and **Directory** (working folder at the time of the task). Select up to five entries and choose **Review selection** for local recommendations. Inspect the request before copying it or asking Codex. Only a confirmed request through the approved CLI sends the selected metrics to Codex and can use quota. This also applies when you select Claude data. Only group totals and short signals for flagged examples are included in the request. Reopening the same selection with identical data in the same window can reuse the last answer for ten minutes. See [privacy details](docs/PRIVACY.md).
+When you reopen the app, the summary can use cached totals first. Opening **Save tokens** loads task details. If the page is empty, check the provider and date range, then look for local session records in `~/.codex/sessions` or `~/.claude/projects`. With auto-refresh off, use the manual control to recalculate. An installed Claude statusLine hook can still deliver updates.
 
-Use the checkboxes at the top of the compact view to show Codex, Claude, or both. Hiding a tool keeps its login and history; it also excludes the tool from the app's display and refreshes until it is shown again.
+The widget on the primary monitor's horizontal taskbar shows the lowest remaining limit for each visible tool. When both are shown, they appear side by side. Setup lets you choose their order. When only one is shown, it uses the full widget size. Hover over the tray icon to see the visible tools' limits. Stale values and failed refreshes are indicated.
 
-Turn on **Auto-refresh** in the compact window or Setup. The app watches for local session changes, reads recent Codex quota events and follows Claude statusLine updates. The compact window, Insights, token details, taskbar and tray update together. **Refresh** still requests a fresh reading manually. Turning off automatic checks stops session monitoring and automatic CLI requests. An installed Claude statusLine hook can still deliver updates.
+<details>
+<summary><strong>Setup and connection checks</strong></summary>
 
-The widget on the primary monitor's horizontal taskbar shows the lowest remaining limit for each visible tool. When both are shown, they appear side by side; Setup lets you choose their order. When only one is shown, it uses the full widget size. Hover over the tray icon to see the visible tools' limits. Stale values and failed refreshes are indicated.
+![Setup with provider connections, theme and language controls](docs/images/app-setup.png)
 
-<table>
-  <tr>
-    <th width="40%">Compact view</th>
-    <th width="60%">Setup and health</th>
-  </tr>
-  <tr>
-    <td align="center"><img src="docs/images/app-compact.png" alt="Compact side-by-side Codex and Claude usage dashboard" width="100%"></td>
-    <td align="center"><img src="docs/images/app-setup.png" alt="Setup screen with provider connections, theme, and language controls" width="100%"></td>
-  </tr>
-  <tr>
-    <td>See remaining quota, reset time, and connection status in a small window.</td>
-    <td>Check CLI login, Claude events, local details, and Windows startup behavior.</td>
-  </tr>
-</table>
+</details>
 
 <details>
 <summary><strong>Local token details</strong></summary>
@@ -135,19 +152,19 @@ The widget on the primary monitor's horizontal taskbar shows the lowest remainin
 
 </details>
 
-The screenshots use representative sample data and do not contain personal sessions or local usage.
+The screenshots use sample data. The [45-second walkthrough](docs/images/walkthrough-45s.mp4) shows an earlier version of the quota and forecast screens.
 
 ## How it differs
 
-The product is deliberately narrow: a Windows decision surface for two AI coding tools.
+Use the compact view to check your limits and the detailed views to investigate changes.
 
 | Question | Answer shown by the app |
 | --- | --- |
 | Will I run out before reset? | Observed burn rate, forecast range, and confidence |
 | Why did usage suddenly accelerate? | Quota and token spike detection against your recent median |
 | Did I use more than usual? | Yesterday and previous-seven-day comparisons |
-| What should I change now? | Slowdown percentage, repetitive-work review, and model-switch suggestion |
-| Where does my data go? | Local files and local app windows; no product telemetry |
+| What should I change in my next request? | An example task, the evidence behind a signal and an instruction to copy |
+| Where does my data go? | Usage is analyzed locally. You choose whether to send a review to Codex. |
 
 Tools such as [ccusage](https://github.com/ryoppippi/ccusage) are better when broad provider support, terminal automation, or JSON output is the priority. Codex Claude Usage instead connects Codex and Claude quotas with forecasting and action recommendations in a Windows tray app.
 
@@ -174,7 +191,7 @@ flowchart LR
     J --> K["Local app window"]
 ```
 
-Codex collection requests only `account/rateLimits/read` from the installed CLI's app server. Claude uses `statusLine` events and a one-shot `/usage` fallback. Session readers aggregate token numbers without copying prompt or response bodies into analytics.
+Codex quota checks use `account/rateLimits/read` on the installed CLI's app server. Claude uses `statusLine` events and a one-shot `/usage` fallback. Session readers aggregate token numbers without copying prompt or response bodies into analytics.
 
 For the design rationale, formulas, confidence thresholds, anomaly rules, WebView lifecycle, and unsigned-beta tradeoffs, read [Building a Windows quota forecaster for Codex CLI and Claude Code](docs/ENGINEERING_STORY.md).
 
@@ -200,6 +217,7 @@ The NSIS installer is written to `src-tauri/target/release/bundle/nsis/`.
 
 ## Current limitations
 
+- Review signals identify work to inspect. They cannot measure waste, guarantee savings or change your prompts automatically.
 - Windows only.
 - Codex collection depends on account-method support in the installed Codex CLI.
 - Claude's one-shot fallback depends on the current `/usage` output format.
