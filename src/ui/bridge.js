@@ -24,8 +24,10 @@ function watchUsage(render, { button, onError, interval = 30000, initial = true 
   let dirty = false;
   let collecting = false;
   const label = button?.textContent;
+  let lastBusy;
   function busy(running) {
-    if (!button) return;
+    if (!button || (running === lastBusy && button.disabled === running)) return;
+    lastBusy = running;
     button.disabled = running;
     button.setAttribute("aria-busy", String(running));
     button.textContent = running ? "갱신 중" : label;
@@ -87,6 +89,8 @@ window.usageApp = {
   watchUsage,
   snapshot: () => invoke("snapshot"),
   projectUsage: (query) => invoke("project_usage", { query }),
+  prepareReview: (selection) => invoke("prepare_usage_review", { selection }),
+  requestReview: (id) => invoke("request_usage_review", { id }),
   refreshSnapshot: () => invoke("refresh_snapshot"),
   setupSnapshot: () => invoke("setup_snapshot"),
   refreshSetupSnapshot: () => invoke("refresh_setup_snapshot"),
@@ -94,6 +98,7 @@ window.usageApp = {
   setOpacity: (value) => invoke("set_opacity", { value }),
   minimize: () => invoke("minimize_window"),
   close: () => invoke("close_window"),
+  fitCompact: (height) => invoke("fit_compact", { height }),
   startResize: () => window.__TAURI__.window.getCurrentWindow().startResizeDragging("SouthEast"),
   openCompact: () => invoke("show_window", { label: "compact" }),
   openDetails: () => invoke("show_window", { label: "details" }),

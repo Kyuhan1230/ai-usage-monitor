@@ -31,7 +31,7 @@ const tauriConfig = JSON.parse(fs.readFileSync(path.join(root, "src-tauri", "tau
 const tauriCiConfig = JSON.parse(fs.readFileSync(path.join(root, "src-tauri", "tauri.ci.conf.json"), "utf8"));
 const cargoToml = fs.readFileSync(path.join(root, "src-tauri", "Cargo.toml"), "utf8");
 const capabilities = JSON.parse(fs.readFileSync(path.join(root, "src-tauri", "capabilities", "default.json"), "utf8"));
-assert.strictEqual(packageJson.version, "1.2.20");
+assert.strictEqual(packageJson.version, "1.2.21");
 assert.strictEqual(packageJson.productName, "Codex Claude Usage");
 assert.strictEqual(tauriConfig.version, packageJson.version);
 // Cargo.toml 버전은 앱이 스스로 보고하는 버전에 섞여 들어간다.
@@ -415,33 +415,29 @@ assert(/body\s*\{[^}]*overflow-x:\s*hidden/s.test(compactCss), "Compact 창은 �
 assert(/body\s*\{[^}]*overflow-y:\s*auto/s.test(compactCss), "작은 Compact 창은 전체 세로 스크롤로 기능에 접근할 수 있어야 합니다.");
 assert(/\.meters\s*\{[^}]*overflow:\s*visible/s.test(compactCss), "확대 시 공급자 한도 카드가 잘리면 안 됩니다.");
 assert(/\.shell\s*\{[^}]*display:\s*flex[^}]*flex-direction:\s*column/s.test(compactCss), "Compact shell은 내용이 넘칠 때 자연스럽게 늘어나는 세로 흐름이어야 합니다.");
-assert(/\.controls\s*\{[^}]*margin-top:\s*auto/s.test(compactCss), "Compact 하단 조작부는 남는 높이를 흡수해 액션 바와 함께 바닥에 정렬해야 합니다.");
-assert(/"compact"\s*=>\s*\(\s*"compact\.html",\s*"Codex Claude Usage",\s*560\.0,\s*320\.0,\s*340\.0,\s*320\.0,/s.test(rustEntry), "Compact 기본 높이는 불필요한 하단 공백 없이 320px이어야 합니다.");
-assert(compactCss.includes("--compact-font-body: 13px"), "Compact 기본 본문 글꼴 토큰이 필요합니다.");
-assert(compactCss.includes("--compact-font-title: 18px"), "Compact 기본 제목 글꼴 토큰이 필요합니다.");
-assert(compactCss.includes("--compact-font-meta: 12px"), "Compact 기본 보조 글꼴 토큰이 필요합니다.");
-assert(compactCss.includes("@media (max-width: 499px) and (max-height: 560px)"), "세로 카드의 중간 높이 밀도 단계가 필요합니다.");
-assert(compactCss.includes("@media (max-height: 520px)"), "Compact 기본 높이를 포함하는 밀도 단계가 필요합니다.");
-assert(compactCss.includes("--compact-font-body: 12px"), "낮은 Compact 창은 본문 글꼴을 단계적으로 줄여야 합니다.");
-assert(compactCss.includes("--compact-font-title: 16px"), "낮은 Compact 창은 제목 글꼴을 단계적으로 줄여야 합니다.");
-assert(compactCss.includes("--compact-font-meta: 11px"), "Compact 보조 글꼴은 11px 아래로 줄이면 안 됩니다.");
-assert(compactCss.includes("--compact-control-height: 28px"), "낮은 Compact 창에서도 조작 높이는 28px 이상이어야 합니다.");
+assert(/"compact"\s*=>\s*\(\s*"compact\.html",\s*"Codex Claude Usage",\s*448\.0,\s*244\.0,\s*320\.0,\s*160\.0,/s.test(rustEntry), "요약은 최소 320px 폭까지 작게 열 수 있어야 합니다.");
+assert(rustEntry.includes('require_window(&window, &["compact"])?;') && rustEntry.includes("height.clamp(160.0, 520.0)"), "자동 높이 변경은 요약 창의 허용 범위로 한정해야 합니다.");
+assert(compactHtml.includes('data-tauri-drag-region'), "프레임 없는 창을 제목으로 옮길 수 있어야 합니다.");
+const drag = JSON.parse(fs.readFileSync(path.join(root,"src-tauri","capabilities","compact.json"),"utf8"));
+assert.deepStrictEqual(drag.windows, ["compact"]);
+assert.deepStrictEqual(drag.permissions, ["core:window:allow-start-dragging"]);
+assert(compactHtml.includes('popovertarget="options"') && compactHtml.includes('id="options" popover'), "보기 설정을 더보기에서 열 수 있어야 합니다.");
+assert(!compactScript.includes("분 전 갱신"), "경과 시간을 계속 늘려 표시하지 않습니다.");
+for (const id of ["codex", "claude"]) {
+  assert(compactHtml.includes('aria-expanded="false" aria-controls="' + id + '-detail"'));
+  assert(compactHtml.includes('id="' + id + '-detail" hidden'));
+}
 assert(!/\.provider-decision\s*\{[^}]*(?:overflow:\s*(?:auto|scroll))/s.test(compactCss), "공급자 결정 안내에 중첩 스크롤이 생기면 안 됩니다.");
-assert(/\.provider-decision\s*\{[^}]*padding:\s*5px 6px/s.test(compactCss), "공급자 결정 안내의 안쪽 여백을 작게 유지해야 합니다.");
-assert.strictEqual((compactCss.match(/\.provider-decision (?:strong|span)\s*\{[^}]*font-size:\s*11px/gs) || []).length, 2, "공급자 결정 문구는 최소 11px를 유지해야 합니다.");
 assert(!/\bzoom\s*:|transform\s*:\s*scale/i.test(compactCss), "Compact 화면 전체를 강제로 축소하면 안 됩니다.");
 assert(compactHtml.includes('id="resize-grip"'), "프레임 없는 Compact 창에 크기 조절 손잡이가 필요합니다.");
 assert(bridgeScript.includes('startResizeDragging("SouthEast")'), "Compact 크기 조절은 Tauri 창 API를 사용해야 합니다.");
-assert(compactCss.includes("@media (max-width: 340px)"), "Compact 창에 최소 폭 레이아웃이 필요합니다.");
-assert(compactCss.includes("@media (min-width: 500px)"), "Compact 기본 화면은 공급자 카드를 좌우로 배치해야 합니다.");
-assert(compactCss.includes("@media (max-width: 499px)"), "좁은 Compact 화면은 공급자 카드를 한 열로 전환해야 합니다.");
+assert(compactCss.includes("@media (max-width: 365px)"), "좁은 창에서도 남은 비율과 리셋 시각이 보여야 합니다.");
 for (const id of ["codex-decision", "claude-decision"]) {
   assert(compactHtml.includes(`id="${id}"`) && compactHtml.includes('aria-live="polite"'), `공급자별 메시지 누락: ${id}`);
 }
 assert(compactHtml.includes('class="provider-icon"'), "각 공급자 카드에 단색 아이콘이 필요합니다.");
-assert.strictEqual((compactHtml.match(/class="scope-visual"/g) || []).length, 5, "각 한도의 포함 범위를 미니 스케일로 표시해야 합니다.");
-assert.strictEqual((compactHtml.match(/class="limit-meta"/g) || []).length, 2, "리셋과 갱신 시각은 카드마다 한 줄로 묶어야 합니다.");
-assert(compactCss.includes('.limit-name[data-scope="long"] .scope-visual i'), "단기와 장기 한도의 시각적 범위를 구분해야 합니다.");
+assert.strictEqual((compactHtml.match(/role="meter"/g) || []).length, 5, "한도별로 접근 가능한 잔량을 제공해야 합니다.");
+assert(!compactHtml.includes('class="scope-visual"'), "같은 막대를 중복해서 표시하지 않습니다.");
 assert(compactScript.includes('dataset.level = level(percent)'), "잔여 퍼센트 숫자에 임계값 상태를 표시해야 합니다.");
 assert(providerViewScript.includes("alert.provider === provider"), "공급자 메시지는 해당 공급자의 판정만 사용해야 합니다.");
 assert(compactCss.includes('background: var(--bar-fill)'), "막대 채움은 중성 명암 토큰을 사용해야 합니다.");
@@ -603,7 +599,8 @@ async function testTaskbarQuotaColors() {
   };
   const label = { textContent: '', title: '', classList: classes() };
   const elements = { 'codex-value': label, 'claude-value': { classList: classes() }, 'codex-entry': {}, 'claude-entry': {}, 'empty-value': {} };
-  const body = { classList: classes(), appendChild() {} };
+  let writes = 0;
+  const body = { classList: classes(), appendChild() { writes++; } };
   let response = { providers: [{ provider: 'codex', percent: 16, stale: false, tooltip: 'usage' }], light: true };
   let fail = false;
   const context = {
@@ -625,6 +622,10 @@ async function testTaskbarQuotaColors() {
     assert.strictEqual(body.classList.contains('dark'), true);
   };
   await check(16, null);
+  const firstWrites = writes;
+  assert(firstWrites > 0);
+  await check(16, null);
+  assert.strictEqual(writes, firstWrites, "unchanged quota must not reinsert the taskbar widget");
   await check(15, 'caution');
   await check(11, 'caution');
   await check(10, 'warning');
@@ -639,6 +640,7 @@ async function testTaskbarQuotaColors() {
   await context.refresh();
   assert.strictEqual(label.textContent, '--%');
   for (const level of ['caution', 'warning', 'critical']) assert.strictEqual(label.classList.contains(level), false);
+  await check(5, 'critical'); // Recover even when the last good reading is unchanged.
   await check(80, null);
 }
 testTaskbarQuotaColors().then(() => process.stdout.write('PASS taskbar quota color behavior\n')).catch((error) => { console.error(error); process.exitCode = 1; });

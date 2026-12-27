@@ -276,7 +276,83 @@ fn provider_from_status(status: &Value) -> Option<&'static str> {
     }
 }
 
-fn samples(history: &[Value], current: Option<&Value>, provider: &str, kind: &str) -> Vec<Sample> {
+// Store only measurements needed by the forecast. Never retain raw records,
+// messages, prompts, or arbitrary fields from the local history files.
+#[derive(Default)]
+pub struct LimitHistory {
+    files: Vec<crate::storage::HistoryFile>,
+    visible: [bool; 2],
+    count: usize,
+    series: std::collections::HashMap<(&'static str, &'static str), Vec<(i64, f64)>>,
+}
+
+impl LimitHistory {
+    fn push(&mut self, status: &Value) {
+        let Some(provider) = provider_from_status(status) else {
+            return;
+        };
+        if !self.visible[usize::from(provider == "claude")] {
+            return;
+        }
+        self.count += 1;
+        let Some(time) = crate::collector::captured_ms(status) else {
+            return;
+        };
+        let Some(limits) = status.get("limits").and_then(Value::as_array) else {
+            return;
+        };
+        let kinds: &[&str] = if provider == "codex" {
+            &["five_hour", "weekly", "monthly"]
+        } else {
+            &["five_hour", "seven_day"]
+        };
+        for &kind in kinds {
+            if let Some(remaining) = limits
+                .iter()
+                .find(|limit| limit["type"] == kind)
+                .and_then(|limit| limit["remaining_percent"].as_f64())
+                .filter(|value| (0.0..=100.0).contains(value))
+            {
+                self.series
+                    .entry((provider, kind))
+                    .or_default()
+                    .push((time, remaining));
+            }
+        }
+    }
+
+    fn finish(&mut self) {
+        for points in self.series.values_mut() {
+            points.sort_by_key(|p| p.0);
+            points.dedup_by_key(|p| p.0);
+        }
+    }
+
+    pub fn refresh(&mut self, root: &std::path::Path, visible: [bool; 2], force: bool) {
+        let files = crate::storage::history_files(root, 30);
+        if !force && files == self.files && visible == self.visible {
+            return;
+        }
+        *self = Self {
+            visible,
+            ..Self::default()
+        };
+        for file in &files {
+            for record in crate::storage::read_json_lines(&file.path) {
+                self.push(&record);
+            }
+        }
+        self.files = files;
+        self.finish();
+    }
+}
+
+fn samples(
+    history: &LimitHistory,
+    current: Option<&Value>,
+    provider: &str,
+    kind: &str,
+) -> Vec<Sample> {
     // The history log intentionally skips repeated percentages. A current
     // reading anchors each series without duplicating rows on disk.
     let sample = |status: &Value| {
@@ -302,13 +378,17 @@ fn samples(history: &[Value], current: Option<&Value>, provider: &str, kind: &st
         return Vec::new();
     };
     let mut result = history
-        .iter()
-        .filter(|status| provider_from_status(status) == Some(provider))
-        .filter_map(sample)
-        .filter(|item| item.captured_ms < latest.captured_ms)
+        .series
+        .get(&(provider, kind))
+        .into_iter()
+        .flatten()
+        .take_while(|p| p.0 < latest.captured_ms)
+        .map(|&(captured_ms, remaining)| Sample {
+            captured_ms,
+            remaining,
+            limit: Value::Null,
+        })
         .collect::<Vec<_>>();
-    result.sort_by_key(|sample| sample.captured_ms);
-    result.dedup_by_key(|sample| sample.captured_ms);
     result.push(latest);
     result
 }
@@ -989,7 +1069,7 @@ pub(crate) fn expire_forecasts(report: &mut Value, now_ms: i64) {
 }
 
 pub fn build_analytics(
-    history: &[Value],
+    history: &LimitHistory,
     current: &[&Value],
     rows: &[UsageRow],
     now_ms: i64,
@@ -1103,7 +1183,7 @@ pub fn build_analytics(
         "schemaVersion": 1,
         "generatedAt": iso(now_ms),
         "thresholds": {"warning": 25, "critical": 10},
-        "historySampleCount": history.len(),
+        "historySampleCount": history.count,
         "usageRowCount": rows.len(),
         "providers": providers,
         "alerts": alerts,
@@ -1118,6 +1198,50 @@ pub fn build_analytics(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn build_analytics(
+        history: &[Value],
+        current: &[&Value],
+        rows: &[UsageRow],
+        now_ms: i64,
+    ) -> Value {
+        let mut series = LimitHistory {
+            visible: [true; 2],
+            ..Default::default()
+        };
+        for record in history {
+            series.push(record);
+        }
+        series.finish();
+        super::build_analytics(&series, current, rows, now_ms)
+    }
+
+    #[test]
+    fn history_refresh_tracks_append_visibility_and_removal() {
+        let root =
+            std::env::temp_dir().join(format!("usage-forecast-history-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("2026-12-28.jsonl");
+        let record = json!({"source":"codex_session","captured_at":"2026-12-28T00:00:00Z","limits":[{"type":"weekly","remaining_percent":15}]});
+        std::fs::write(&path, format!("{record}\n")).unwrap();
+        let mut history = LimitHistory::default();
+        history.refresh(&root, [true, true], false);
+        assert_eq!(history.series[&("codex", "weekly")].len(), 1);
+        std::fs::write(&path, format!("{record}\n{record}\n")).unwrap();
+        history.refresh(&root, [true, true], false);
+        assert_eq!(history.count, 2);
+        assert_eq!(history.series[&("codex", "weekly")].len(), 1);
+        history.refresh(&root, [false, true], false);
+        assert_eq!(history.count, 0);
+        assert!(history.series.is_empty());
+        history.refresh(&root, [true, true], false);
+        assert_eq!(history.count, 2);
+        std::fs::remove_file(path).unwrap();
+        history.refresh(&root, [true, true], false);
+        assert!(history.series.is_empty());
+        let _ = std::fs::remove_dir(root);
+    }
 
     #[test]
     fn current_cache_and_savings_prices_are_explicit() {

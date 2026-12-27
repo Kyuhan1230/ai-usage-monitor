@@ -5,6 +5,7 @@ mod datetime;
 mod hook;
 mod monitor;
 mod projects;
+mod review_runner;
 mod storage;
 mod taskbar_widget;
 mod tray_usage;
@@ -30,6 +31,7 @@ use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindo
 use tauri_plugin_notification::NotificationExt;
 
 struct RuntimeState {
+    review: review_runner::ReviewState,
     project_books: Mutex<Option<std::sync::Arc<projects::Books>>>,
     setup_check: Mutex<()>,
     manual_check: Mutex<()>,
@@ -38,6 +40,7 @@ struct RuntimeState {
     window: Mutex<WindowState>,
     provider_auth: Mutex<ProviderAuthCache>,
     last_alert_signature: Mutex<String>,
+    last_tray: Mutex<Option<tray_usage::TrayUsage>>,
 }
 
 #[derive(Clone, Default)]
@@ -56,6 +59,7 @@ impl Default for RuntimeState {
     fn default() -> Self {
         Self {
             project_books: Mutex::new(None),
+            review: review_runner::ReviewState::default(),
             setup_check: Mutex::new(()),
             manual_check: Mutex::new(()),
             monitor: OnceLock::new(),
@@ -66,6 +70,7 @@ impl Default for RuntimeState {
             }),
             provider_auth: Mutex::new(ProviderAuthCache::default()),
             last_alert_signature: Mutex::new(stored_notification_signature()),
+            last_tray: Mutex::default(),
         }
     }
 }
@@ -526,6 +531,45 @@ fn start_activity_monitor(app: AppHandle) {
 }
 
 #[tauri::command]
+async fn prepare_usage_review(
+    window: WebviewWindow,
+    app: AppHandle,
+    selection: projects::review::Selection,
+) -> Result<Value, String> {
+    require_window(&window, &["details"])?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<RuntimeState>();
+        let books = state
+            .project_books
+            .lock()
+            .map_err(|_| "expired")?
+            .clone()
+            .ok_or("expired")?;
+        let hidden = hidden_providers();
+        let visible = !hidden.iter().any(|p| p == "codex");
+        let (draft, mut view) = books.prepare(selection, hidden, crate::datetime::now_ms())?;
+        view["ready"] = json!(visible && resolve_codex_command().is_some());
+        view["codexHidden"] = json!(!visible);
+        *state.review.draft.lock().map_err(|_| "expired")? = Some(draft);
+        Ok::<_, String>(view)
+    })
+    .await
+    .map_err(|_| "failed")?
+}
+
+#[tauri::command]
+async fn request_usage_review(
+    window: WebviewWindow,
+    app: AppHandle,
+    id: u64,
+) -> Result<String, String> {
+    require_window(&window, &["details"])?;
+    tauri::async_runtime::spawn_blocking(move || app.state::<RuntimeState>().review.run(id))
+        .await
+        .map_err(|_| "failed")?
+}
+
+#[tauri::command]
 async fn project_usage(
     window: WebviewWindow,
     app: AppHandle,
@@ -682,6 +726,26 @@ fn set_opacity(app: AppHandle, value: f64) -> Result<Value, String> {
         .expect("window state lock")
         .opacity = opacity;
     Ok(snapshot_value(&app))
+}
+
+// Only the frameless summary may fit its own height. Keep the user's width.
+#[tauri::command]
+async fn fit_compact(window: WebviewWindow, height: f64) -> Result<(), String> {
+    require_window(&window, &["compact"])?;
+    if !height.is_finite() {
+        return Err("invalid height".into());
+    }
+    if window.is_minimized().map_err(|e| e.to_string())? {
+        return Ok(());
+    }
+    let scale = window.scale_factor().map_err(|e| e.to_string())?;
+    let mut size = window.inner_size().map_err(|e| e.to_string())?;
+    let requested = (height.clamp(160.0, 520.0) * scale).ceil() as u32;
+    if size.height != requested {
+        size.height = requested;
+        window.set_size(size).map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -885,10 +949,10 @@ fn create_secondary_window(app: &AppHandle, label: &str) -> Result<WebviewWindow
         "compact" => (
             "compact.html",
             "Codex Claude Usage",
-            560.0,
+            448.0,
+            244.0,
             320.0,
-            340.0,
-            320.0,
+            160.0,
             false,
         ),
         "insights" => (
@@ -1147,7 +1211,12 @@ fn update_usage_tray(app: &AppHandle) {
     let codex = read_json(&directory.join("status.json"));
     let claude = read_json(&directory.join("claude-status.json"));
     let usage = tray_usage::select_usage(codex.as_ref(), claude.as_ref(), &hidden_providers());
-    if let Some(percent) = usage.percent {
+    let state = app.state::<RuntimeState>();
+    // Do not hold a lock while dispatching calls to the window thread.
+    if state.last_tray.lock().expect("tray state").as_ref() == Some(&usage) {
+        return;
+    }
+    let icon = if let Some(percent) = usage.percent {
         let mut pixels = tray_usage::render_percent(percent);
         if usage.stale {
             for pixel in pixels.as_chunks_mut::<4>().0 {
@@ -1156,12 +1225,13 @@ fn update_usage_tray(app: &AppHandle) {
                 }
             }
         }
-        let _ = tray.set_icon(Some(tauri::image::Image::new_owned(pixels, 32, 32)));
-    } else if let Some(icon) = app.default_window_icon() {
-        let _ = tray.set_icon(Some(icon.clone()));
-    }
+        Some(tauri::image::Image::new_owned(pixels, 32, 32))
+    } else {
+        app.default_window_icon().cloned()
+    };
     let tooltip: String = usage.tooltip.chars().take(120).collect();
-    let _ = tray.set_tooltip(Some(tooltip));
+    let applied = tray.set_icon(icon).is_ok() && tray.set_tooltip(Some(tooltip)).is_ok();
+    *state.last_tray.lock().expect("tray state") = applied.then_some(usage);
 }
 
 #[tauri::command]
@@ -1278,10 +1348,8 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             build_tray(app)?;
-            update_usage_tray(app.handle());
-            taskbar_widget::start(app.handle().clone());
-            start_activity_monitor(app.handle().clone());
-            start_update_monitor(app.handle().clone());
+            // Let WebView2 create the requested foreground window first.
+            // The widget and index can start afterwards without a fixed delay.
             if !std::env::args().any(|argument| argument == "--background") {
                 let first_window = if onboarding_complete() {
                     "compact"
@@ -1290,6 +1358,10 @@ pub fn run() {
                 };
                 show_window_by_label(app.handle(), first_window).map_err(std::io::Error::other)?;
             }
+            update_usage_tray(app.handle());
+            start_activity_monitor(app.handle().clone());
+            taskbar_widget::start(app.handle().clone());
+            start_update_monitor(app.handle().clone());
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -1314,12 +1386,15 @@ pub fn run() {
             taskbar_usage,
             refresh_snapshot,
             project_usage,
+            prepare_usage_review,
+            request_usage_review,
             setup_snapshot,
             refresh_setup_snapshot,
             complete_onboarding,
             set_activity_monitoring,
             set_always_on_top,
             set_opacity,
+            fit_compact,
             minimize_window,
             close_window,
             show_window,

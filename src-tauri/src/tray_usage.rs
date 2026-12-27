@@ -1,5 +1,6 @@
 use serde_json::Value;
 
+#[derive(PartialEq, Eq)]
 pub struct TrayUsage {
     pub percent: Option<u8>,
     pub tooltip: String,

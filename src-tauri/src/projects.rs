@@ -1,6 +1,10 @@
 //! Per-directory accounting lives in memory. Paths in a log are untrusted labels,
 //! never filesystem targets. No prompt, tool input or session id is exported.
 use crate::usage::UsageRow;
+#[path = "review.rs"]
+pub mod review;
+#[path = "savings.rs"]
+mod savings;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -62,6 +66,9 @@ struct Activity {
     errors: u32,
     repeat: u32,
     repeated_kind: usize,
+    waits: u32,
+    idle: u32,
+    after_idle: bool,
 }
 
 const KINDS: [&str; 5] = ["run", "edit", "read", "search", "other"];
@@ -79,6 +86,8 @@ struct Task {
     output: u64,
     events: u64,
     activity: Activity,
+    long_inputs: u64,
+    after_idle_tokens: u64,
 }
 
 impl Task {
@@ -89,6 +98,12 @@ impl Task {
             row.input_tokens
                 .saturating_add(row.cache_creation_input_tokens)
         };
+        if row.provider == "codex" && row.input_tokens >= 200_000 {
+            self.long_inputs += 1;
+        }
+        if std::mem::take(&mut self.activity.after_idle) {
+            self.after_idle_tokens = self.after_idle_tokens.saturating_add(row.total_tokens);
+        }
         self.total = self.total.saturating_add(row.total_tokens);
         self.uncached = self.uncached.saturating_add(uncached);
         self.cached = self.cached.saturating_add(row.cached_input_tokens);
@@ -111,6 +126,10 @@ impl Task {
         ]
     }
 
+    fn flagged(&self) -> bool {
+        self.signals().contains(&true) || self.activity.idle >= 3 || self.long_inputs >= 5
+    }
+
     fn view(&self, provider: &str) -> Value {
         let [repeat, failures, large_input] = self.signals();
         let activity = &self.activity;
@@ -127,7 +146,9 @@ impl Task {
             "tokens":self.total, "uncached":self.uncached, "cached":self.cached, "output":self.output,
             "events":self.events, "kind":kind, "calls":activity.calls.iter().map(|v|*v as u64).sum::<u64>(),
             "errors":activity.errors, "maxSame":activity.repeat, "sameKind":KINDS[activity.repeated_kind],
-            "repeated":repeat,"failures":failures,"largeInput":large_input
+            "repeated":repeat,"failures":failures,"largeInput":large_input,
+            "waits":activity.waits,"idle":activity.idle,"longInputs":self.long_inputs,
+            "afterIdleTokens":self.after_idle_tokens
         })
     }
 }
@@ -136,6 +157,11 @@ impl Task {
 #[derive(Clone, Default)]
 pub struct Log {
     tasks: Vec<Task>,
+    project: Option<Arc<Directory>>,
+    session: Directory,
+    waiting: HashSet<[u8; 32]>,
+    compacted: bool,
+    previous_total: Option<[u8; 32]>,
     dir: Arc<Directory>,
     number: u32,
     at: Option<i64>,
@@ -159,9 +185,59 @@ fn fingerprint(name: &str, value: &Value) -> [u8; 32] {
     digest.finalize().into()
 }
 
+fn usage_pair(cumulative: &Value, last: &Value) -> [u8; 32] {
+    let mut digest = Sha256::new();
+    digest.update(fingerprint("total", cumulative));
+    digest.update(fingerprint("last", last));
+    digest.finalize().into()
+}
+
+fn empty_wait(text: &str) -> bool {
+    let mut lines = text.trim().lines();
+    lines
+        .next()
+        .and_then(|s| s.strip_prefix("Script running with cell ID "))
+        .is_some_and(|s| !s.is_empty() && s.len() <= 80)
+        && lines
+            .next()
+            .is_some_and(|s| s.starts_with("Wall time ") && s.ends_with(" seconds"))
+        && lines.next() == Some("Output:")
+        && lines.next().is_none()
+}
+
 impl Log {
+    pub fn bind_session(&mut self, provider: &str, file: &str) {
+        if self.tasks.is_empty() || !self.session.key.is_empty() {
+            return;
+        }
+        let key = format!("{:x}", Sha256::digest(format!("{provider}\0{file}")))[..24].to_owned();
+        let date = &self.tasks[0].date;
+        let channel = if provider == "codex" {
+            "Codex"
+        } else {
+            "Claude"
+        };
+        let name = format!("{channel} · {date} · {}", &key[..6]);
+        self.session = Directory {
+            key,
+            name,
+            path: String::new(),
+        };
+    }
+    fn group<'a>(&'a self, task: &'a Task, group: Group) -> &'a Directory {
+        match group {
+            Group::Directory => &task.dir,
+            Group::Project => self.project.as_deref().unwrap_or(&task.dir),
+            Group::Session => &self.session,
+        }
+    }
+
     pub fn matches_tasks(&self, prior: Option<&Self>) -> bool {
-        prior.map_or(self.tasks.is_empty(), |other| other.tasks == self.tasks)
+        prior.map_or(self.tasks.is_empty(), |other| {
+            other.tasks == self.tasks
+                && other.project == self.project
+                && other.session == self.session
+        })
     }
 
     pub fn is_empty(&self) -> bool {
@@ -173,6 +249,7 @@ impl Log {
         self.pending = Activity::default();
         self.seen.clear();
         self.tool_ids.clear();
+        self.waiting.clear();
         self.number = self.number.saturating_add(1);
         self.at = timestamp(record);
     }
@@ -187,6 +264,9 @@ impl Log {
                 self.begin(record);
             }
             self.dir = Arc::new(dir);
+            if self.project.is_none() && !self.dir.key.is_empty() {
+                self.project = Some(self.dir.clone());
+            }
         }
     }
 
@@ -215,7 +295,15 @@ impl Log {
             "Read" | "read_file" | "list_dir" => 2,
             "Grep" | "Glob" | "WebSearch" | "web_search" | "search" => 3,
             // Polling an existing operation is not a retry.
-            "wait" | "write_stdin" | "TaskOutput" | "" => return,
+            "wait" => {
+                if !id.is_null() && self.waiting.len() < 512 {
+                    self.waiting.insert(fingerprint("wait", id));
+                }
+                let a = self.activity();
+                a.waits = a.waits.saturating_add(1);
+                return;
+            }
+            "write_stdin" | "TaskOutput" | "" => return,
             _ => 4,
         };
         let a = self.activity();
@@ -241,6 +329,18 @@ impl Log {
         let p = &record["payload"];
         match (record["type"].as_str(), p["type"].as_str()) {
             (Some("session_meta"), _) => self.cwd(&p["cwd"], record),
+            (Some("compacted"), _) => self.compacted = true,
+            (Some("response_item"), Some("function_call_output"))
+                if !self.waiting.is_empty()
+                    && self.waiting.remove(&fingerprint("wait", &p["call_id"])) =>
+            {
+                // A wait that only reports an active cell and has no output. Never retain text.
+                if p["output"].as_str().is_some_and(empty_wait) {
+                    let a = self.activity();
+                    a.idle = a.idle.saturating_add(1);
+                    a.after_idle = true;
+                }
+            }
             (Some("turn_context"), _) | (Some("event_msg"), Some("task_started")) => {
                 let id = p["turn_id"]
                     .as_str()
@@ -275,15 +375,28 @@ impl Log {
         // Never deduplicate by size alone. Only an identical cumulative and
         // per-call pair identifies a repeated usage notification.
         let cumulative = &info["total_token_usage"];
+        let last = &info["last_token_usage"];
+        let total = cumulative["total_tokens"]
+            .as_u64()
+            .filter(|n| *n > 0)
+            .map(|_| fingerprint("cumulative", cumulative));
+        // Compaction can emit a context size with zero input/output and no
+        // change in cumulative usage. It adds no usage to the thread counter.
+        if std::mem::take(&mut self.compacted)
+            && total.is_some()
+            && self.previous_total == total
+            && last["input_tokens"] == 0
+            && last["output_tokens"] == 0
+            && last["total_tokens"].as_u64().is_some_and(|v| v > 0)
+        {
+            self.previous_usage = Some(usage_pair(cumulative, last));
+            return true;
+        }
+        self.previous_total = total;
         let next = cumulative["total_tokens"]
             .as_u64()
             .filter(|n| *n > 0)
-            .map(|_| {
-                let mut digest = Sha256::new();
-                digest.update(fingerprint("total", cumulative));
-                digest.update(fingerprint("last", &info["last_token_usage"]));
-                digest.finalize().into()
-            });
+            .map(|_| usage_pair(cumulative, last));
         let same = next.is_some() && next == self.previous_usage;
         self.previous_usage = next;
         same
@@ -350,15 +463,30 @@ pub struct Books {
     pub logs: [Vec<Arc<Log>>; 2],
 }
 
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum Group {
+    #[default]
+    Directory,
+    Project,
+    Session,
+}
+
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Query {
+    #[serde(default)]
+    pub savings: bool,
+    #[serde(default)]
+    pub group: Group,
     pub provider: String,
     pub days: u16,
     pub directory: Option<String>,
     pub only_flagged: bool,
     pub project_page: usize,
     pub task_page: usize,
+    // A drill-down refers to an existing session by its opaque id, never a path.
+    pub focus_task: Option<(u32, Option<i64>)>,
     pub reveal: bool,
     pub search: String,
 }
@@ -400,6 +528,18 @@ fn offset(page: usize, size: usize) -> usize {
     page.min(size.saturating_sub(1) / PAGE) * PAGE
 }
 
+fn period(days: u16, now_ms: i64) -> impl Fn(&Task) -> bool {
+    let day = |ms| {
+        crate::datetime::from_millis(ms)
+            .and_then(|t| t.checked_to_offset(crate::datetime::KST))
+            .map(|t| t.date().to_string())
+            .unwrap_or_default()
+    };
+    let first = day(now_ms.saturating_sub(i64::from(days.saturating_sub(1)) * 86_400_000));
+    let today = day(now_ms);
+    move |task| task.total > 0 && (days == 0 || (task.date >= first && task.date <= today))
+}
+
 impl Books {
     pub fn report(&self, q: &Query, hidden: &[String], now_ms: i64) -> Result<Value, String> {
         if !matches!(q.provider.as_str(), "all" | "codex" | "claude")
@@ -409,14 +549,10 @@ impl Books {
         {
             return Err("잘못된 프로젝트 필터입니다.".into());
         }
-        let day = |ms| {
-            crate::datetime::from_millis(ms)
-                .and_then(|t| t.checked_to_offset(crate::datetime::KST))
-                .map(|t| t.date().to_string())
-                .unwrap_or_default()
-        };
-        let today = day(now_ms);
-        let first = day(now_ms - i64::from(q.days.saturating_sub(1)) * 86_400_000);
+        if q.savings {
+            return Ok(self.savings(q, hidden, now_ms));
+        }
+        let in_period = period(q.days, now_ms);
         let mut groups = HashMap::<&str, (&Directory, Totals)>::new();
         let mut all = Totals::default();
         let mut selected = Totals::default();
@@ -427,22 +563,26 @@ impl Books {
             {
                 continue;
             }
-            for task in self.logs[i].iter().flat_map(|log| &log.tasks) {
-                if task.total == 0 || (q.days != 0 && (task.date < first || task.date > today)) {
+            for (log, task) in self.logs[i]
+                .iter()
+                .flat_map(|log| log.tasks.iter().map(move |t| (log, t)))
+            {
+                if !in_period(task) {
                     continue;
                 }
-                let key = task.dir.key.as_str();
-                let flagged = task.signals().contains(&true);
+                let dir = log.group(task, q.group);
+                let key = dir.key.as_str();
+                let flagged = task.flagged();
                 all.add(i, task, flagged);
                 groups
                     .entry(key)
-                    .or_insert_with(|| (&task.dir, Totals::default()))
+                    .or_insert_with(|| (dir, Totals::default()))
                     .1
                     .add(i, task, flagged);
                 if q.directory.as_deref().is_none_or(|id| id == key) {
                     selected.add(i, task, flagged);
                     if !q.only_flagged || flagged {
-                        tasks.push((provider, task));
+                        tasks.push((provider, task, log.session.key.as_str()));
                     }
                 }
             }
@@ -463,15 +603,30 @@ impl Books {
         groups.sort_unstable_by(|(a, x), (b, y)| {
             y.sum().cmp(&x.sum()).then_with(|| a.key.cmp(&b.key))
         });
-        tasks.sort_by(|(_, a), (_, b)| {
+        tasks.sort_by(|(_, a, sa), (_, b, sb)| {
             b.total
                 .cmp(&a.total)
                 .then_with(|| b.at.cmp(&a.at))
                 .then_with(|| a.dir.key.cmp(&b.dir.key))
                 .then_with(|| a.number.cmp(&b.number))
+                .then_with(|| sa.cmp(sb))
         });
-        let start = offset(q.project_page, groups.len());
-        let task_start = offset(q.task_page, tasks.len());
+        let mut start = offset(q.project_page, groups.len());
+        let mut task_start = offset(q.task_page, tasks.len());
+        if let (Group::Session, Some(id), Some((number, at))) =
+            (q.group, q.directory.as_deref(), q.focus_task)
+        {
+            // Locate the example only after applying the provider, date and privacy filters.
+            if let Some(index) = tasks
+                .iter()
+                .position(|(_, t, session)| *session == id && t.number == number && t.at == at)
+            {
+                task_start = index / PAGE * PAGE;
+                if let Some(index) = groups.iter().position(|(dir, _)| dir.key == id) {
+                    start = index / PAGE * PAGE;
+                }
+            }
+        }
         let projects = groups.iter().skip(start).take(PAGE).map(|(dir,t)|json!({
             "key":dir.key,"name":label(dir,q.reveal),"tokens":t.sum(),"codex":t.tokens[0],"claude":t.tokens[1],
             "count":t.count,"flagged":t.flagged
@@ -480,7 +635,11 @@ impl Books {
             .iter()
             .skip(task_start)
             .take(PAGE)
-            .map(|(p, t)| t.view(p))
+            .map(|(p, t, session)| {
+                let mut v = t.view(p);
+                v["session"] = json!(session);
+                v
+            })
             .collect::<Vec<_>>();
         Ok(json!({
             "tokens":all.sum(),"projectCount":count,"matched":groups.len(),"count":all.count,"flagged":all.flagged,
@@ -560,6 +719,60 @@ mod tests {
             },
         );
         assert_eq!(log.tasks[idx].signals(), [false, false, true]);
+    }
+
+    #[test]
+    fn no_cost_for_context_size_after_compaction_with_flat_counter() {
+        let mut log = Log::default();
+        let initial = json!({"total_token_usage":{"total_tokens":500},"last_token_usage":{"input_tokens":480,"output_tokens":20,"total_tokens":500}});
+        let marker = json!({"total_token_usage":{"total_tokens":500},"last_token_usage":{"input_tokens":0,"output_tokens":0,"total_tokens":250}});
+        assert!(!log.duplicate(&initial));
+        log.codex(&json!({"type":"compacted","payload":{}}));
+        assert!(log.duplicate(&marker));
+        assert!(log.duplicate(&marker));
+        let mut changed = marker.clone();
+        changed["total_token_usage"]["total_tokens"] = json!(750);
+        log.codex(&json!({"type":"compacted","payload":{}}));
+        assert!(!log.duplicate(&changed));
+        log.codex(&json!({"type":"compacted","payload":{}}));
+        assert!(!log.duplicate(&initial));
+    }
+
+    #[test]
+    fn only_linked_empty_waits_flag_and_credit_next_record() {
+        let mut log = Log::default();
+        let out = |id: u32, text: &str| json!({"type":"response_item","payload":{"type":"function_call_output","call_id":id,"output":text}});
+        let empty = "Script running with cell ID 123\nWall time 3.2 seconds\nOutput:\n";
+        let row = UsageRow {
+            provider: "codex".into(),
+            input_tokens: 205_000,
+            cached_input_tokens: 205_000,
+            total_tokens: 205_001,
+            events: 1,
+            ..Default::default()
+        };
+        let t = log.slot(&row, &Value::Null);
+        log.codex(&out(5, empty));
+        for i in 0..5 {
+            log.tool("wait", &Value::Null, &json!(i));
+            log.codex(&out(
+                i,
+                if i < 3 {
+                    empty
+                } else {
+                    "Script running with cell ID 1\nWall time 1 seconds\nOutput:\nsome progress"
+                },
+            ));
+            log.codex(&out(i, empty));
+            log.credit(t, &row);
+        }
+        let task = &log.tasks[0];
+        assert!(task.flagged());
+        assert_eq!(task.activity.waits, 5);
+        assert_eq!(task.activity.idle, 3);
+        assert_eq!(task.after_idle_tokens, 615003);
+        assert_eq!(task.long_inputs, 5);
+        assert_eq!(task.activity.repeat, 0);
     }
 
     #[test]

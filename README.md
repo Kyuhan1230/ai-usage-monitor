@@ -99,7 +99,11 @@ See [PRIVACY.md](docs/PRIVACY.md) for the complete data and network inventory.
 
 ## Screens
 
-Open **Projects** in the compact view to compare working folders over time and inspect tasks. Attribution follows the session working directory. Unknown directories remain unassigned. Expand a task for evidence of repeated tool inputs, recorded errors or large uncached inputs. Flags are review prompts. Token counts cover the whole task. Project data stays in memory and parent paths are hidden by default.
+Choose **Save tokens** to see the last seven days of usage and the first issue to check. This view runs on your PC without model calls. The copy button copies a short, fixed instruction you can paste into your next request. It never edits a project or sends a message. The chart separates fresh input, output and cache reads. The shares describe usage and do not predict costs or savings.
+
+Choose **Projects** in the details window to compare working folders over time and inspect tasks. Attribution follows the session working directory. Unknown directories remain unassigned. Expand a task for evidence of repeated tool inputs, recorded errors or large uncached inputs. Flags are review prompts. Token counts cover the whole task. Project data stays in memory and parent paths are hidden by default.
+
+Switch between **Project** (initial folder), **Session** (one local conversation log) and **Directory** (working folder at the time of the task). Select up to five entries and choose **Review selection** for local recommendations. Inspect the request before copying it or asking Codex. Only a confirmed request through the approved CLI sends the selected metrics to Codex and can use quota. This also applies when you select Claude data. Only group totals and short signals for flagged examples are included in the request. Reopening the same selection with identical data in the same window can reuse the last answer for ten minutes. See [privacy details](docs/PRIVACY.md).
 
 Use the checkboxes at the top of the compact view to show Codex, Claude, or both. Hiding a tool keeps its login and history; it also excludes the tool from the app's display and refreshes until it is shown again.
 

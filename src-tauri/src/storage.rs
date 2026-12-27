@@ -29,9 +29,21 @@ pub fn now_kst_iso() -> String {
     crate::datetime::iso(time::OffsetDateTime::now_utc().to_offset(crate::datetime::KST))
 }
 
+fn is_reparse(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
 pub fn read_bounded(path: &Path, maximum: u64) -> Option<Vec<u8>> {
     let metadata = fs::symlink_metadata(path).ok()?;
-    if !metadata.is_file() || metadata.len() > maximum {
+    if !metadata.is_file() || is_reparse(&metadata) || metadata.len() > maximum {
         return None;
     }
     let mut data = Vec::new();
@@ -175,25 +187,41 @@ pub fn append_history_if_changed(
     Ok(true)
 }
 
-pub fn read_history(history_dir: &Path, maximum_files: usize) -> Vec<Value> {
-    let mut names = match fs::read_dir(history_dir) {
-        Ok(entries) => entries
-            .filter_map(Result::ok)
-            .filter(|entry| entry.file_type().is_ok_and(|t| t.is_file()))
-            .map(|entry| entry.path())
-            .filter(|path| {
-                path.extension()
-                    .is_some_and(|extension| extension == "jsonl")
-            })
-            .collect::<Vec<_>>(),
-        Err(_) => return Vec::new(),
+#[derive(PartialEq, Eq, Clone)]
+pub struct HistoryFile {
+    pub path: PathBuf,
+    size: u64,
+    modified: std::time::SystemTime,
+}
+
+pub fn history_files(history_dir: &Path, maximum_files: usize) -> Vec<HistoryFile> {
+    if !fs::symlink_metadata(history_dir).is_ok_and(|m| m.is_dir() && !is_reparse(&m)) {
+        return Vec::new();
+    }
+    let Ok(entries) = fs::read_dir(history_dir) else {
+        return Vec::new();
     };
-    names.sort();
-    let start = names.len().saturating_sub(maximum_files);
-    names[start..]
-        .iter()
-        .flat_map(|path| read_json_lines(path))
-        .collect()
+    let mut files = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let path = entry.path();
+            if path.extension()? != "jsonl" {
+                return None;
+            }
+            let meta = entry.metadata().ok()?;
+            if !meta.is_file() || is_reparse(&meta) {
+                return None;
+            }
+            Some(HistoryFile {
+                path,
+                size: meta.len(),
+                modified: meta.modified().ok()?,
+            })
+        })
+        .collect::<Vec<_>>();
+    files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    files.drain(..files.len().saturating_sub(maximum_files));
+    files
 }
 
 pub fn read_json_lines(path: &Path) -> Vec<Value> {
@@ -231,7 +259,9 @@ mod tests {
         });
         assert!(append_history_if_changed(&root, &first, None).unwrap());
         assert!(!append_history_if_changed(&root, &same, Some(&first)).unwrap());
-        assert_eq!(read_history(&root, 30).len(), 1);
+        let files = history_files(&root, 30);
+        assert_eq!(files.len(), 1);
+        assert_eq!(read_json_lines(&files[0].path).len(), 1);
         let _ = fs::remove_dir_all(root);
     }
 }

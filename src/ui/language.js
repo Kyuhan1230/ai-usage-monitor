@@ -9,6 +9,25 @@
 
   const EN = {
     "사용량 요약": "Usage overview",
+    "한도 예측": "Limit forecast",
+    "합계": "Total",
+    "입력": "Input",
+    "캐시 읽기": "Cache read",
+    "캐시 쓰기": "Cache write",
+    "출력": "Output",
+    "남은 한도": "Remaining",
+    "더보기": "More",
+    "보기 설정": "Display options",
+    "연결 확인": "Check connection",
+    "설정에서 확인": "Check setup",
+    "이전 값": "Last known",
+    "갱신 중 · 이전 값": "Updating · last known",
+    "Codex 분석 열기": "Open Codex insights",
+    "Claude 분석 열기": "Open Claude insights",
+    "연결 확인 · 이전 값": "Check connection · last known",
+    "조회 실패 · 이전 값": "Update failed · last known",
+    "자동 갱신 꺼짐 · 이전 값": "Auto-refresh off · last known",
+    "더보기에서 표시할 도구를 선택하세요.": "Choose tools in More.",
     "표시할 도구": "Tools to show",
     "표시": "Show",
     "표시할 도구가 없습니다.": "No tools selected.",
@@ -57,9 +76,12 @@
     "창 크기 조절": "Resize window",
     "드래그하여 창 크기 조절": "Drag to resize window",
     "모델·날짜별 토큰": "Tokens by model and date",
+    "토큰 사용량": "Token usage",
     "토큰 사용 내역": "Token usage",
     "프로젝트": "Projects",
-    "프로젝트와 토큰 상세": "Projects and token details",
+    "토큰 절약과 프로젝트별 내역": "Token savings and project usage",
+    "토큰 절약": "Save tokens",
+    "절약": "Save",
     "날짜·모델": "Date & model",
     "보기 선택": "Choose view",
     "집계 기간": "Period",
@@ -399,7 +421,10 @@
   });
 
   document.addEventListener("DOMContentLoaded", () => {
-    applyLanguage(readLanguage());
+    // Korean is already in the document. A language switch reloads the
+    // window, so there is no need to walk or observe this DOM in Korean.
+    if (readLanguage() !== "en") return;
+    applyLanguage("en");
     observer.observe(document.body, {
       childList: true,
       subtree: true,

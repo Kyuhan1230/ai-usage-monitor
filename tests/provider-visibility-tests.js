@@ -86,7 +86,7 @@ async function main() {
   snapshot.refresh = { state: "partial", errors: { claude: "usage_unavailable" } };
   snapshot.codex.ageMs = 600001;
   await events["usage-changed"]();
-  assert.strictEqual(elements["codex-state"].textContent, "오래됨");
+  assert.strictEqual(elements["codex-state"].textContent, "이전 값");
   assert.strictEqual(elements["claude-state"].textContent, "갱신 실패");
   elements["auto-refresh"].checked = false;
   await elements["auto-refresh"].listeners.change();
@@ -140,7 +140,33 @@ async function main() {
   assert.strictEqual(elements["codex-weekly-row"].hidden, false);
   assert.strictEqual(elements["codex-weekly"].textContent, "97%");
   assert.strictEqual(elements["codex-today"].textContent, "오늘 1,234,567 토큰");
-  assert.strictEqual(elements["codex-state"].textContent, "세션 수신");
+  assert.strictEqual(elements["codex-state"].textContent, "");
+  assert.strictEqual(elements["codex-detail"].hidden, true);
+  snapshot.codex.ageMs = 299999;
+  await events["usage-changed"]();
+  assert.strictEqual(elements["codex-state"].textContent, "");
+  for (const age of [300000, 104 * 60 * 1000]) {
+    snapshot.codex.ageMs = age;
+    snapshot.codex.status.captured_at = new Date(now - age).toISOString();
+    await timers[0]();
+    assert.strictEqual(elements["codex-state"].textContent, "이전 값");
+    assert.strictEqual(elements["codex-weekly"].textContent, "97%");
+    assert.strictEqual(elements["codex-approval"].hidden, false);
+    assert.strictEqual(cards.codex.dataset.old, "true");
+  }
+  elements["codex-toggle"].listeners.click();
+  assert.strictEqual(elements["codex-detail"].hidden, false);
+  assert.match(elements["codex-stamp"].textContent, /^마지막 수신 \d{2}\/\d{2} \d{2}:\d{2}$/);
+  snapshot.refresh.errors.codex = "usage_unavailable";
+  await events["usage-changed"]();
+  assert.strictEqual(elements["codex-state"].textContent, "조회 실패 · 이전 값");
+  snapshot.refresh.errors.codex = "cli_approval_required";
+  snapshot.codex.ageMs = 0;
+  snapshot.codex.status.captured_at = new Date(now).toISOString();
+  await events["usage-changed"]();
+  assert.strictEqual(elements["codex-state"].textContent, "");
+  assert.strictEqual(elements["codex-detail"].hidden, false, "새 수신으로 열어둔 세부 정보가 닫히면 안 됩니다.");
+  elements["codex-toggle"].listeners.click();
   assert.strictEqual(elements["codex-approval"].hidden, true);
   snapshot.analytics.providers.codex.comparison.todayTokens++;
   await timers[0]();
@@ -149,6 +175,8 @@ async function main() {
   snapshot.codex.limits.weekly.resetAtMs = now - 1;
   snapshot.analytics.generatedAt = new Date(now - 86400000).toISOString();
   await events["usage-changed"]();
+  assert.strictEqual(elements["codex-weekly-row"].hidden, true);
+  assert.strictEqual(elements["codex-state"].textContent, "수신 대기");
   assert.strictEqual(elements["codex-weekly-bar"].hidden, true);
   assert.strictEqual(elements["codex-weekly"].textContent, "—");
   assert.strictEqual(elements["codex-today"].hidden, true);

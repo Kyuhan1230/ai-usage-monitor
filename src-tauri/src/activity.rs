@@ -75,9 +75,13 @@ mod native {
         }
 
         pub fn poll(&self) -> Option<bool> {
+            self.wait(0)
+        }
+
+        pub fn wait(&self, timeout_ms: u32) -> Option<bool> {
             // SAFETY: the borrow keeps the handle alive for both calls.
             unsafe {
-                match WaitForSingleObject(self.0, 0) {
+                match WaitForSingleObject(self.0, timeout_ms) {
                     WAIT_OBJECT_0 => FindNextChangeNotification(self.0).ok().map(|_| true),
                     WAIT_TIMEOUT => Some(false),
                     _ => None,
@@ -93,9 +97,83 @@ mod native {
     }
 }
 
+// One non-blocking wake-up per burst. Keep Watch::due and latest_changed as
+// the reconciliation path if a handle is lost or a writer keeps its file open.
+#[cfg(windows)]
+pub struct Wake {
+    alive: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(windows)]
+impl Wake {
+    pub fn start(root: &Path, notify: impl Fn() + Send + 'static) -> Option<Self> {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let alive = Arc::new(AtomicBool::new(true));
+        let running = alive.clone();
+        let root = root.to_path_buf();
+        std::thread::Builder::new()
+            .name("usage-watch".into())
+            .spawn(move || {
+                while running.load(Ordering::Acquire) {
+                    let Some(changes) = native::Changes::open(&root) else {
+                        std::thread::sleep(Duration::from_secs(2));
+                        continue;
+                    };
+                    while running.load(Ordering::Acquire) {
+                        match changes.wait(1000) {
+                            Some(true) if running.load(Ordering::Acquire) => {
+                                notify();
+                                // Bound wake-ups from streaming tools without delaying the first record.
+                                std::thread::sleep(Duration::from_millis(160));
+                            }
+                            Some(_) => {}
+                            None => {
+                                std::thread::sleep(Duration::from_secs(1));
+                                break;
+                            }
+                        }
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self { alive })
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Wake {
+    fn drop(&mut self) {
+        self.alive
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
 #[cfg(all(windows, test))]
 mod tests {
     use super::*;
+    #[test]
+    fn notification_wakes_a_sleeping_receiver() {
+        let dir = std::env::temp_dir().join(format!("usage-wake-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let wake = Wake::start(&dir, move || {
+            let _ = tx.try_send(());
+        })
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            std::fs::write(dir.join("record.jsonl"), b"{}\n").unwrap();
+            if rx.recv_timeout(Duration::from_millis(80)).is_ok() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "missing directory wake");
+        }
+        drop(wake);
+        std::fs::remove_file(dir.join("record.jsonl")).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
     #[test]
     fn creation_and_append_signal_without_waiting_for_reconciliation() {
         let dir = std::env::temp_dir().join(format!("usage-watch-{}", std::process::id()));

@@ -98,6 +98,7 @@ async function main() {
         limits: { five_hour: { remaining_percent: 100 }, weekly: { remaining_percent: 100 }, seven_day: { remaining_percent: 100 } } };
       const snapshot = () => ({
         hiddenProviders: hidden(),
+        monitoring: {enabled:window.__monitor !== false},
         providers: { codex: { authState: "authenticated" }, claude: { authState: "authenticated" } },
         codex: tool, claude: tool,
         capture: { codexFreshnessMs: 600000, claudeFreshnessMs: 600000 },
@@ -111,6 +112,8 @@ async function main() {
         core: { invoke: async (command, args = {}) => {
           if (command === "taskbar_usage") return window.__mock;
           if (command === "project_usage") return window.__report(args.query);
+          if (command === "prepare_usage_review") return window.__draft(args.selection);
+          if (command === "request_usage_review") return window.__requestReview(args.id);
           if (command === "set_provider_hidden") {
             const next = hidden().filter((provider) => provider !== args.provider);
             if (args.hidden) next.push(args.provider);
@@ -118,7 +121,11 @@ async function main() {
             for (const callback of callbacks) callback();
             return next;
           }
-          return snapshot();
+          if (command === "fit_compact") {
+            window.__fitHeight = args.height;
+            return;
+          }
+          return { ...snapshot(), ...window.__meterChanges };
         } },
         event: { listen: async (_name, callback) => { callbacks.push(callback); window.__notify = callback; return () => {}; } },
         window: { getCurrentWindow: () => ({ startResizeDragging: async () => {} }) }
@@ -139,6 +146,9 @@ async function main() {
     }
 
     await require("./projects-ui.js")({navigate, evaluate, cdp, wait, output});
+    if (process.env.USAGE_DESIGN_LOOP === "1") {
+      await require("./ux-design-loops.js")({navigate, evaluate, cdp, wait, output});
+    }
     const entryScreenshots = [];
     for (const showClaude of [false, true]) {
       await navigate("compact.html", 560, 380, 1);
