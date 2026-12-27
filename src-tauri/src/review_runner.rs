@@ -41,14 +41,28 @@ impl ReviewState {
     pub fn run(&self, id: u64) -> Result<String, String> {
         let _guard = self.running.try_lock().map_err(|_| "busy")?;
         let hidden = crate::hidden_providers();
-        let prompt = Draft::take(&mut *self.draft.lock().map_err(|_| "expired")?, id, &hidden)?;
-        let cli = resolve_codex_command().ok_or("approval")?;
+        if !self
+            .draft
+            .lock()
+            .map_err(|_| "expired")?
+            .as_ref()
+            .is_some_and(|draft| draft.matches(id, &hidden))
+        {
+            return Err("expired".into());
+        }
         if !confirm() {
+            // Consume only this draft, never a replacement made while waiting.
+            let mut draft = self.draft.lock().map_err(|_| "expired")?;
+            let _ = Draft::take(&mut draft, id, &hidden);
             return Err("cancelled".into());
         }
+        // Confirmation can stay open indefinitely. Recheck the trusted binary,
+        // provider visibility and the exact single-use preview after that wait.
+        let cli = resolve_codex_command().ok_or("approval")?;
         if crate::hidden_providers() != hidden {
             return Err("expired".into());
         }
+        let prompt = Draft::take(&mut *self.draft.lock().map_err(|_| "expired")?, id, &hidden)?;
         let mut cmd = executable_command(&cli);
         let scratch = std::env::temp_dir().join(format!(
             "usage-review-{}-{}",

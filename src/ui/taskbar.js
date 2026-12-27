@@ -14,11 +14,14 @@ function renderValue(label, percent, stale) {
 }
 
 let requestId = 0;
+let lastView = null;
 async function refresh() {
   const id = ++requestId;
   try {
     const usage = await window.__TAURI__.core.invoke("taskbar_usage");
     if (id !== requestId) return;
+    const view = JSON.stringify([usage.providers, usage.light]);
+    if (view === lastView) return;
     const visible = usage.providers.filter((item) => entries[item.provider]);
     for (const [provider, entry] of Object.entries(entries)) {
       const item = visible.find((candidate) => candidate.provider === provider);
@@ -32,8 +35,10 @@ async function refresh() {
     emptyValue.hidden = visible.length > 0;
     document.body.classList.toggle("dual", visible.length === 2);
     document.body.classList.toggle("dark", !usage.light);
+    lastView = view;
   } catch (_) {
     if (id !== requestId) return;
+    lastView = null;
     for (const entry of Object.values(entries)) {
       if (!entry.root.hidden) renderValue(entry.value, null, false);
     }

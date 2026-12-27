@@ -31,12 +31,13 @@
   }
 
   let mode = "savings";
-  const savings = window.tokenSavings({t, n, time, node});
+  let focusTask = null;
+  const savings = window.tokenSavings({t, n, time, node, openTask});
   const review = window.usageReview({query, t, n, english, time, node, folder});
   const scopes = {
-    directory: [t("디렉터리", "Directory"), "directories", t("작업 당시 폴더별로 모았습니다.", "Working folder at the time of each task.")],
-    session: [t("세션", "Session"), "sessions", t("대화 기록 파일별로 모았습니다. 끝 6자리는 구분용입니다.", "One log per session. The suffix distinguishes sessions.")],
-    project: [t("프로젝트", "Project"), "projects", t("세션을 시작한 폴더가 같으면 한 프로젝트로 묶습니다.", "Sessions starting in the same folder form one project.")],
+    directory: [t("디렉터리", "Directory"), "directories", t("작업을 실행한 폴더 기준", "Working folder at the time of each task.")],
+    session: [t("세션", "Session"), "sessions", t("끝 6자리로 세션을 구분합니다", "One log per session. The suffix distinguishes sessions.")],
+    project: [t("프로젝트", "Project"), "projects", t("세션을 시작한 폴더 기준", "Sessions starting in the same folder form one project.")],
   };
   const scope = () => scopes[query.group];
   function heading(report) {
@@ -48,7 +49,10 @@
     $("task-heading").title = focus;
     $("task-scope").textContent = t(`${n(report.selectedTokens)} 토큰 · 작업 ${n(report.selectedCount)}개 · 사용량순`,
       `${n(report.selectedTokens)} tokens · ${n(report.selectedCount)} tasks · highest usage first`);
-    $("all-projects").disabled = query.directory === null;
+    if (query.directory === null) {
+      $("task-scope").textContent = t("사용량이 많은 순", "Highest usage first");
+    }
+    $("all-projects").hidden = query.directory === null;
     $("only-flagged").setAttribute("aria-pressed", String(query.onlyFlagged));
     $("only-flagged").textContent = query.onlyFlagged
       ? t("모든 작업 보기", "Show all tasks")
@@ -75,6 +79,7 @@
   }
 
   function select(key) {
+    focusTask = null;
     query.directory = key;
     query.taskPage = 0;
     tasks.scrollTop = 0;
@@ -113,11 +118,17 @@
 
   function evidence(task) {
     const reasons = [];
-    if (task.idle >= 3) reasons.push([
-      t(`빈 대기 ${n(task.idle)}회`, `${n(task.idle)} empty waits`),
-      t(`진행 결과가 없던 대기 직후 사용량은 ${n(task.afterIdleTokens)}토큰입니다. 재확인 간격을 늘리고 완료 또는 실패 시점에만 결과를 받으세요. 이 수치에는 캐시와 이후 작업도 포함됩니다.`,
-        `Usage after empty waits was ${n(task.afterIdleTokens)} tokens, including cache and subsequent work. Wait longer and report only completion or failure.`),
-    ]);
+    if (task.idle >= 3) {
+      const after = task.afterIdleTokens;
+      const metric = Number.isSafeInteger(after) && after >= 0
+        ? t(" 대기 뒤 사용한 " + n(after) + "토큰에 캐시와 후속 작업이 포함됩니다.",
+          " The " + n(after) + " tokens after waits include cache and subsequent work.")
+        : "";
+      reasons.push([
+        t("빈 대기 " + n(task.idle) + "회", n(task.idle) + " empty waits"),
+        t("확인 간격을 늘리고 완료나 실패 시점에 결과를 받으세요.", "Wait longer and check the final result.") + metric,
+      ]);
+    }
     if (task.longInputs >= 5) reasons.push([
       t(`긴 입력 ${n(task.longInputs)}회`, `${n(task.longInputs)} long inputs`),
       t("20만 토큰 이상 입력이 반복됐습니다. 개발과 배포를 나누고 변경점과 실패한 테스트만 요약해서 새 세션을 시작하세요.", "Repeated inputs of 200k+ tokens. Separate development from release checks and carry a short handoff into a new session."),
@@ -143,7 +154,10 @@
     const row = node("details", "task");
     const key = [task.session, task.key, task.provider, task.at, task.number, task.date].join("-");
     row.dataset.key = key;
-    row.open = opened.has(key);
+    const target = focusTask && task.session === focusTask.session && task.provider === focusTask.provider
+      && task.number === focusTask.number && task.at === focusTask.at;
+    row.open = Boolean(target || opened.has(key));
+    if (target) row.dataset.target = "true";
     const summary = node("summary");
     const header = node("span", "row-head");
     const name = node("bdi", "task-name", folder(task.directory));
@@ -163,7 +177,7 @@
     const body = node("div", "task-details");
     const values = node("dl");
     for (const [label, value] of [
-      [t("비캐시 입력", "Uncached input"), task.uncached],
+      [t("새 입력", "Uncached input"), task.uncached],
       [t("캐시 읽기", "Cache read"), task.cached],
       [t("출력", "Output"), task.output],
       [t("도구 호출", "Tool calls"), task.calls],
@@ -182,6 +196,7 @@
   }
 
   function clear(message) {
+    focusTask = null;
     review.reset();
     savings.clear(message);
     last = "";
@@ -233,6 +248,15 @@
     pages("project-pages","projectPage",report.matched,report.pageSize);
     pages("task-pages","taskPage",report.taskCount,report.pageSize);
     review.sync();
+    if (focusTask) {
+      focusTask = null;
+      const target = tasks.querySelector('[data-target="true"]');
+      if (target) {
+        list.querySelector('[aria-pressed="true"]')?.scrollIntoView({block:"nearest"});
+        target.querySelector("summary").focus({preventScroll:true});
+        target.scrollIntoView({block:"nearest"});
+      }
+    }
     if (active) {
       const root = focusList ? list : tasks;
       const item = [...root.querySelectorAll("[data-key]")].find(el => el.dataset.key === wasFocused && (el.type === "checkbox") === focusCheck);
@@ -263,6 +287,7 @@
           const request = mode === "savings"
             ? {...query, savings:true, directory:null, onlyFlagged:false, reveal:false, search:""}
             : {...query};
+          if (mode === "projects" && focusTask) request.focusTask = [focusTask.number, focusTask.at ?? null];
           const report = await window.usageApp.projectUsage(request);
           if (ticket === revision) render(report);
         } catch (_) {
@@ -283,10 +308,11 @@
   }
 
   function refreshControl(){
-    const auto = mode === "savings" && monitoring;
+    const auto = monitoring;
     $("auto-local").hidden = !auto;
     $("refresh").hidden = auto;
-    if (auto) $("auto-local").textContent=t("자동 갱신 중","Auto-refresh on");
+    const label = t("자동 갱신 중","Auto-refresh on");
+    if (auto && $("auto-local").textContent !== label) $("auto-local").textContent = label;
   }
   function update(provider, snapshot) {
     monitoring = Boolean(snapshot.monitoring?.enabled);
@@ -301,49 +327,60 @@
     }
   }
 
-  function showView(next) {
-    if (next === mode) return;
+  function openTask(example) {
+    if (example?.session) showView("projects", "session", example);
+  }
+
+  function showView(next, group = query.group, example = null) {
+    if (next === mode && group === query.group && !example) return;
     mode = next;
+    query.group = group;
     refreshControl();
     for (const view of ["savings","projects","models"]) {
-      $("show-"+view).setAttribute("aria-pressed", String(view===next));
+      if (view !== "projects") $("show-"+view).setAttribute("aria-pressed", String(view===next));
       $(view+"-view").hidden = view !== next;
     }
-    $("period").hidden = next === "models";
-    document.querySelector(".fine-print").hidden = next === "savings";
+    document.querySelector(".fine-print").hidden = next !== "models";
     pending = false;
     clearTimeout(debounce);
     query.reveal = $("reveal-paths").checked = false;
     query.search = $("project-search").value = "";
-    reset();
+    scopeLabels();
+    if (!example) {
+      reset();
+      return;
+    }
+    clear("");
+    focusTask = example;
+    query.directory = example.session;
+    query.onlyFlagged = false;
+    query.taskPage = query.projectPage = 0;
+    list.scrollTop = tasks.scrollTop = 0;
+    load();
   }
+
   function scopeLabels() {
     for (const button of $("scope-picker").children) {
       button.textContent = scopes[button.dataset.group][0];
-      button.setAttribute("aria-pressed",String(button.dataset.group === query.group));
+      button.setAttribute("aria-pressed",String(mode === "projects" && button.dataset.group === query.group));
     }
     $("scope-picker").setAttribute("aria-label",t("집계 단위","Group by"));
     $("scope-hint").textContent = scope()[2];
+    $("project-search").setAttribute("aria-describedby", "scope-hint");
+    $("task-list").setAttribute("aria-describedby", "review-hint");
     const search = t(scope()[0] + " 검색","Search " + scope()[1]);
     $("project-search").placeholder = search;
     $("project-search").setAttribute("aria-label",search);
     $("path-option").hidden = query.group === "session";
   }
   for (const button of $("scope-picker").children) {
-    button.onclick = () => {
-      if (button.dataset.group === query.group) return;
-      query.group = button.dataset.group;
-      query.search = $("project-search").value = "";
-      query.reveal = $("reveal-paths").checked = false;
-      scopeLabels();
-      reset();
-    };
+    button.onclick = () => showView("projects", button.dataset.group);
   }
   scopeLabels();
-  for (const view of ["savings","projects","models"]) {
+  for (const view of ["savings","models"]) {
     $("show-"+view).onclick = () => showView(view);
   }
-  $("period").onchange = (event) => { query.days = Number(event.target.value); reset(); };
+  $("period").addEventListener("change", (event) => { query.days = Number(event.target.value); reset(); });
   $("reveal-paths").onchange = (event) => {
     query.reveal = event.target.checked;
     query.search = $("project-search").value = "";

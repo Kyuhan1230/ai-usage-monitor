@@ -13,27 +13,28 @@
 <body>
   <main class="page">
     <header class="hero">
-      <div>
-        <h1>토큰 사용 내역</h1>
-      </div>
+      <h1>토큰 사용량</h1>
       <nav class="switch" aria-label="보기 선택">
         <button id="show-savings" aria-pressed="true" type="button">절약</button>
-        <button id="show-projects" aria-pressed="false" type="button">프로젝트</button>
+        <div id="scope-picker" data-literal role="group">
+          <button id="show-projects" type="button" data-group="project" aria-pressed="false">프로젝트</button>
+          <button type="button" data-group="session" aria-pressed="false">세션</button>
+          <button type="button" data-group="directory" aria-pressed="false">디렉터리</button>
+        </div>
         <button id="show-models" aria-pressed="false" type="button">날짜·모델</button>
       </nav>
-      <span id="auto-local" hidden data-literal></span>
-      <button id="refresh" type="button">지금 다시 계산</button>
+      <div class="filter-row">
+        <section class="toolbar" aria-label="제공자 필터" hidden></section>
+        <select id="period" aria-label="집계 기간">
+          <option value="0">전체 기간</option>
+          <option value="1">오늘</option>
+          <option value="7" selected>최근 7일</option>
+          <option value="30">최근 30일</option>
+        </select>
+        <span id="auto-local" hidden data-literal></span>
+        <button id="refresh" type="button">지금 다시 계산</button>
+      </div>
     </header>
-
-    <div class="filter-row">
-      <section class="toolbar" aria-label="제공자 필터" hidden></section>
-      <select id="period" aria-label="집계 기간">
-        <option value="0">전체 기간</option>
-        <option value="1">오늘</option>
-        <option value="7" selected>최근 7일</option>
-        <option value="30">최근 30일</option>
-      </select>
-    </div>
 
     <section id="savings-view" data-literal>
       <p id="saving-status" class="empty" role="status" hidden></p>
@@ -57,10 +58,10 @@
             <p id="signal-note"></p>
           </section>
           <section id="next-action">
-            <div id="action-eyebrow"></div>
+            <div id="action-eyebrow" hidden></div>
             <h2 id="action-title"></h2>
             <p id="action-proof"></p>
-            <div id="action-source"></div>
+            <button type="button" id="action-source" hidden></button>
             <div class="action-snippet">
               <label for="action-copy" id="copy-label"></label>
               <textarea id="action-copy" readonly rows="3" spellcheck="false"></textarea>
@@ -82,15 +83,10 @@
       <div id="workspace" class="workspace" hidden>
         <section class="directories pane">
           <header class="pane-head">
-            <div id="scope-picker" class="switch" data-literal role="group">
-              <button type="button" data-group="project" aria-pressed="false">프로젝트</button>
-              <button type="button" data-group="session" aria-pressed="false">세션</button>
-              <button type="button" data-group="directory" aria-pressed="true">디렉터리</button>
-            </div>
+            <input id="project-search" data-literal type="search" autocomplete="off" maxlength="100" spellcheck="false" aria-label="폴더 검색" placeholder="폴더 검색">
             <button type="button" id="all-projects">전체 보기</button>
           </header>
           <p class="reason" id="scope-hint" data-literal></p>
-          <input id="project-search" data-literal type="search" autocomplete="off" maxlength="100" spellcheck="false" aria-label="폴더 검색" placeholder="폴더 검색">
           <div class="legend"><span class="codex">Codex</span><span class="claude">Claude</span></div>
           <div id="project-list" class="scroll-list" data-literal></div>
           <div id="project-pages" class="pages" data-literal hidden></div>
@@ -108,7 +104,7 @@
             </div>
             <button type="button" id="only-flagged" aria-pressed="false" data-literal></button>
           </header>
-          <p class="reason" data-literal id="review-hint"></p>
+          <p class="reason" data-literal id="review-hint" hidden></p>
           <div id="task-list" class="scroll-list" data-literal></div>
           <div id="task-pages" class="pages" data-literal hidden></div>
         </section>
@@ -121,19 +117,19 @@
 
     <section id="models-view" hidden>
       <h2>모델·날짜별 토큰</h2>
-      <p id="summary" class="muted">로컬 집계를 불러오는 중</p>
+      <p id="summary" data-literal class="muted">로컬 집계를 불러오는 중</p>
       <div class="table-shell">
       <table>
         <thead>
           <tr>
-            <th>날짜</th>
+            <th aria-sort="descending"><button type="button" data-sort="date">날짜</button></th>
             <th>도구</th>
             <th>모델</th>
-            <th class="number">Input</th>
-            <th class="number">Cached</th>
-            <th class="number">Cache write</th>
-            <th class="number">Output</th>
-            <th class="number">Total</th>
+            <th class="number"><button type="button" data-sort="totalTokens">합계</button></th>
+            <th class="number">입력</th>
+            <th class="number">캐시 읽기</th>
+            <th class="number">캐시 쓰기</th>
+            <th class="number">출력</th>
             <th class="number">비용 환산</th>
           </tr>
         </thead>

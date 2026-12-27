@@ -145,6 +145,42 @@ mod tests {
         b
     }
     #[test]
+    fn example_opens_the_right_page_in_one_session_only() {
+        let mut book = Books::default();
+        let mut log = Log::default();
+        for number in 1..=(super::super::PAGE as u32 + 3) {
+            log.tasks.push(Task {
+                number,
+                at: Some(i64::from(number)),
+                total: 1000 - u64::from(number),
+                date: "2026-12-26".into(),
+                dir: Arc::new(directory("C:/private/alpha").unwrap()),
+                ..Default::default()
+            });
+        }
+        log.bind_session("codex", "session");
+        let dir = log.session.key.clone();
+        let target = log.tasks.last().unwrap();
+        let number = target.number;
+        let mut q = Query {
+            provider: "all".into(),
+            group: crate::projects::Group::Session,
+            directory: Some(dir),
+            focus_task: Some((number, target.at)),
+            ..Default::default()
+        };
+        book.logs[0].push(Arc::new(log));
+        let found = book.report(&q, &[], 0).unwrap();
+        assert_eq!(found["taskPage"], 1);
+        assert_eq!(found["tasks"][2]["number"], number);
+        assert!(!found.to_string().contains("C:/private/"));
+        let hidden = book.report(&q, &["codex".into()], 0).unwrap();
+        assert_eq!(hidden["taskCount"], 0);
+        q.focus_task = Some((number, None));
+        assert_eq!(book.report(&q, &[], 0).unwrap()["taskPage"], 0);
+    }
+
+    #[test]
     fn includes_later_pages_without_counting_a_task_twice() {
         let b = books();
         let q = Query {

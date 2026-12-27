@@ -121,7 +121,11 @@ async function main() {
             for (const callback of callbacks) callback();
             return next;
           }
-          return snapshot();
+          if (command === "fit_compact") {
+            window.__fitHeight = args.height;
+            return;
+          }
+          return { ...snapshot(), ...window.__meterChanges };
         } },
         event: { listen: async (_name, callback) => { callbacks.push(callback); window.__notify = callback; return () => {}; } },
         window: { getCurrentWindow: () => ({ startResizeDragging: async () => {} }) }
@@ -142,6 +146,9 @@ async function main() {
     }
 
     await require("./projects-ui.js")({navigate, evaluate, cdp, wait, output});
+    if (process.env.USAGE_DESIGN_LOOP === "1") {
+      await require("./ux-design-loops.js")({navigate, evaluate, cdp, wait, output});
+    }
     const entryScreenshots = [];
     for (const showClaude of [false, true]) {
       await navigate("compact.html", 560, 380, 1);

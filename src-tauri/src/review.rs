@@ -118,13 +118,15 @@ pub struct Draft {
 }
 
 impl Draft {
+    pub fn matches(&self, id: u64, hidden: &[String]) -> bool {
+        self.id == id
+            && self.created.elapsed() < Duration::from_secs(600)
+            && self.hidden == hidden
+            && !hidden.iter().any(|p| p == "codex")
+    }
+
     pub fn take(draft: &mut Option<Self>, id: u64, hidden: &[String]) -> Result<String, String> {
-        if !draft.as_ref().is_some_and(|d| {
-            d.id == id
-                && d.created.elapsed() < Duration::from_secs(600)
-                && d.hidden == hidden
-                && !hidden.iter().any(|p| p == "codex")
-        }) {
+        if !draft.as_ref().is_some_and(|d| d.matches(id, hidden)) {
             return Err("expired".into());
         }
         Ok(draft.take().unwrap().prompt)
@@ -226,6 +228,21 @@ mod tests {
             english: false,
         }
     }
+    #[test]
+    fn confirmation_cannot_reuse_an_expired_or_replaced_preview() {
+        let mut draft = Draft {
+            id: 8,
+            hidden: vec![],
+            created: Instant::now(),
+            prompt: String::new(),
+        };
+        assert!(draft.matches(8, &[]));
+        assert!(!draft.matches(7, &[]));
+        assert!(!draft.matches(8, &["codex".to_owned()]));
+        draft.created -= Duration::from_secs(601);
+        assert!(Draft::take(&mut Some(draft), 8, &[]).is_err());
+    }
+
     #[test]
     fn private_preview_scoped_replay_and_hidden_providers() {
         let mut log = Log::default();

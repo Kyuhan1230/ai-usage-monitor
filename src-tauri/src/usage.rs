@@ -7,7 +7,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -69,10 +69,32 @@ struct CacheEntry {
     log: Option<Arc<Log>>,
 }
 
+// Keep the existing single-map cache file compatible with older installations.
+// In memory a Codex change must not walk every Claude session (or vice versa).
+type ProviderFiles = [HashMap<String, CacheEntry>; 2];
+
+fn read_files<'de, D: serde::Deserializer<'de>>(de: D) -> Result<ProviderFiles, D::Error> {
+    let mut files = ProviderFiles::default();
+    for (path, entry) in HashMap::<String, CacheEntry>::deserialize(de)? {
+        if let Some(provider) = Provider::ALL
+            .into_iter()
+            .find(|p| p.name() == entry.provider)
+        {
+            files[provider as usize].insert(path, entry);
+        }
+    }
+    Ok(files)
+}
+
+fn write_files<S: serde::Serializer>(files: &ProviderFiles, out: S) -> Result<S::Ok, S::Error> {
+    out.collect_map(files.iter().flat_map(|group| group.iter()))
+}
+
 #[derive(Default, Deserialize, Serialize)]
 struct UsageCache {
     schema_version: u32,
-    files: HashMap<String, CacheEntry>,
+    #[serde(deserialize_with = "read_files", serialize_with = "write_files")]
+    files: ProviderFiles,
 }
 
 #[derive(Default)]
@@ -82,7 +104,10 @@ pub struct UsageIndex {
     dirty: bool,
     rows: [Vec<UsageRow>; 2],
     loaded: [bool; 2],
+    logs: [Vec<Arc<Log>>; 2],
     latest: [Option<PathBuf>; 2],
+    reconcile_codex: Option<Instant>,
+    defer_projects: bool,
 }
 
 #[derive(Default)]
@@ -427,6 +452,23 @@ impl UsageIndex {
         }
     }
 
+    // Cached totals are enough for the overview. Parse changed files as
+    // usual, but leave unchanged session text on disk until details opens.
+    pub fn summary(path: &Path) -> Self {
+        let mut index = Self::load(path);
+        index.defer_projects = true;
+        index
+    }
+
+    pub fn projects_ready(&self) -> bool {
+        !self.defer_projects
+    }
+
+    pub fn enable_projects(&mut self) {
+        self.defer_projects = false;
+        self.loaded = [false; 2];
+    }
+
     pub fn save(&mut self, path: &Path) {
         if self.dirty {
             self.cache.schema_version = 1;
@@ -448,12 +490,7 @@ impl UsageIndex {
                 if !visible(provider) {
                     return Vec::new();
                 }
-                self.cache
-                    .files
-                    .values()
-                    .filter(|e| e.provider == provider.name() && !e.rows.is_empty())
-                    .filter_map(|e| e.log.clone())
-                    .collect()
+                self.logs[provider as usize].clone()
             }),
         }
     }
@@ -464,7 +501,8 @@ impl UsageIndex {
         let Some(path) = self.latest[provider as usize].as_ref() else {
             return false;
         };
-        let Some(entry) = self.cache.files.get(path.to_string_lossy().as_ref()) else {
+        let Some(entry) = self.cache.files[provider as usize].get(path.to_string_lossy().as_ref())
+        else {
             return false;
         };
         match fs::symlink_metadata(path) {
@@ -476,19 +514,63 @@ impl UsageIndex {
         }
     }
 
+    // A Codex append usually affects one session deep under year/month/day.
+    // Take only that branch on the first signal. Never trust paths from disk
+    // cache as input: latest is set by our own reparse-filtered enumeration.
+    pub fn refresh(
+        &mut self,
+        provider: Provider,
+        root: &Path,
+        notified: bool,
+        force: bool,
+    ) -> Option<Scan> {
+        let codex = provider == Provider::Codex;
+        let now = Instant::now();
+        if force || (codex && self.reconcile_codex.is_some_and(|due| now >= due)) {
+            return Some(self.scan(provider, root));
+        }
+        if !self.latest_changed(provider) {
+            return notified.then(|| self.scan(provider, root));
+        }
+        if codex
+            && let Some(file) = self.latest[provider as usize].clone()
+            && file.starts_with(root)
+        {
+            // Concurrent writes, moves and removals elsewhere must still be
+            // discovered even if this writer never stops. Do not slide the deadline.
+            self.reconcile_codex
+                .get_or_insert(now + Duration::from_secs(2));
+            return Some(self.scan_scope(provider, root, Some(&file)));
+        }
+        Some(self.scan(provider, root))
+    }
+
     pub fn scan(&mut self, provider: Provider, root: &Path) -> Scan {
+        if provider == Provider::Codex {
+            self.reconcile_codex = None;
+        }
+        self.scan_scope(provider, root, None)
+    }
+
+    fn scan_scope(&mut self, provider: Provider, root: &Path, active: Option<&Path>) -> Scan {
         let mut scan = Scan::default();
         let name = provider.name();
         let idx = provider as usize;
         self.generation += 1;
+        let files = &mut self.cache.files[idx];
         let mut pending = vec![root.to_path_buf()];
         let mut complete = true;
         let mut projects_changed = false;
         let recent = SystemTime::now() - Duration::from_secs(3600);
         let mut newest = None;
         while let Some(directory) = pending.pop() {
-            if fs::symlink_metadata(&directory).is_ok_and(|m| is_link(&m)) {
-                continue;
+            match fs::symlink_metadata(&directory) {
+                Ok(meta) if is_link(&meta) => continue,
+                Ok(meta) if meta.is_dir() => {}
+                _ => {
+                    complete = false;
+                    continue;
+                }
             }
             let Ok(entries) = fs::read_dir(directory) else {
                 complete = false;
@@ -509,7 +591,12 @@ impl UsageIndex {
                 }
                 let path = entry.path();
                 if meta.is_dir() {
-                    pending.push(path);
+                    if active.is_none_or(|file| file.starts_with(&path)) {
+                        pending.push(path);
+                    }
+                    continue;
+                }
+                if active.is_some_and(|file| path != file) {
                     continue;
                 }
                 if !meta.is_file() || path.extension().is_none_or(|v| v != "jsonl") {
@@ -533,17 +620,13 @@ impl UsageIndex {
                 if newest.as_ref().is_none_or(|(time, _)| modified_ms > *time) {
                     newest = Some((modified_ms, path.clone()));
                 }
-                let mut previous = self
-                    .cache
-                    .files
-                    .get_mut(key.as_ref())
-                    .filter(|entry| entry.provider == name);
+                let mut previous = files.get_mut(key.as_ref());
                 let unchanged = previous.as_deref().is_some_and(|entry| {
                     entry.modified_ms == modified_ms && entry.size == meta.len()
                 });
                 if let Some(entry) = previous.as_deref_mut()
                     && unchanged
-                    && (entry.log.is_some() || entry.rows.is_empty())
+                    && (self.defer_projects || entry.log.is_some() || entry.rows.is_empty())
                 {
                     entry.generation = self.generation;
                     continue;
@@ -570,7 +653,7 @@ impl UsageIndex {
                         .matches_tasks(previous.as_deref().and_then(|entry| entry.log.as_deref()));
                 // Hydration may also correct older cached totals.
                 self.dirty |= unchanged && previous.as_deref().is_some_and(|e| e.rows != rows);
-                self.cache.files.insert(
+                files.insert(
                     key.into_owned(),
                     CacheEntry {
                         provider: name.to_string(),
@@ -585,27 +668,33 @@ impl UsageIndex {
                 );
             }
         }
-        let count = self.cache.files.len();
-        self.latest[idx] = newest.map(|(_, path)| path);
-        if complete {
-            self.cache
-                .files
-                .retain(|_, entry| entry.provider != name || entry.generation == self.generation);
+        if active.is_some() && newest.is_none() {
+            // The writer disappeared or moved between the probe and enumeration.
+            return self.scan(provider, root);
         }
-        scan.changed = scan.activity || self.cache.files.len() != count;
+        let count = files.len();
+        self.latest[idx] = newest.map(|(_, path)| path);
+        if complete && active.is_none() {
+            files.retain(|_, entry| entry.generation == self.generation);
+        }
+        let removed = files.len() != count;
+        scan.changed = scan.activity || removed;
         self.dirty |= scan.changed;
         if !self.loaded[idx] || scan.changed {
+            self.logs[idx] = files
+                .values()
+                .filter(|entry| !entry.rows.is_empty())
+                .filter_map(|entry| entry.log.clone())
+                .collect();
             let rows = merge_rows(
-                self.cache
-                    .files
+                files
                     .values()
-                    .filter(|entry| entry.provider == name)
                     .flat_map(|entry| entry.rows.iter().cloned())
                     .collect(),
             );
             // Tool failures and a directory change can affect a task even
             // when the date/model totals have not changed.
-            scan.changed &= projects_changed || self.rows[idx] != rows;
+            scan.changed &= removed || projects_changed || self.rows[idx] != rows;
             self.rows[idx] = rows;
             self.loaded[idx] = true;
         }
@@ -708,6 +797,14 @@ mod tests {
         index.scan(Provider::Claude, &claude);
         let rows = [index.rows(Provider::Codex), index.rows(Provider::Claude)].concat();
         index.save(&cache);
+        let disk: serde_json::Value = serde_json::from_slice(&fs::read(&cache).unwrap()).unwrap();
+        assert_eq!(disk["schema_version"], 1);
+        let entries = disk["files"].as_object().unwrap();
+        assert_eq!(entries.len(), 2);
+        for entry in entries.values() {
+            assert!(entry.get("provider").is_some());
+            assert!(entry.get("cursor").is_none() && entry.get("log").is_none());
+        }
         assert_eq!(rows.len(), 2);
         assert_eq!(
             rows.iter()
@@ -716,7 +813,20 @@ mod tests {
                 .total_tokens,
             1100
         );
-        let mut restored = UsageIndex::load(&cache);
+        let mut restored = UsageIndex::summary(&cache);
+        for provider in Provider::ALL {
+            let root = if provider == Provider::Codex {
+                &codex
+            } else {
+                &claude
+            };
+            assert!(!restored.scan(provider, root).changed);
+            assert_eq!(restored.rows(provider), index.rows(provider));
+        }
+        assert!(!restored.projects_ready());
+        assert!(restored.books(|_| true).logs.iter().all(Vec::is_empty));
+        restored.enable_projects();
+        assert!(restored.projects_ready());
         assert!(!restored.scan(Provider::Codex, &codex).changed);
         assert!(!restored.scan(Provider::Claude, &claude).changed);
         assert_eq!(
@@ -727,6 +837,64 @@ mod tests {
             .concat(),
             rows
         );
+        let filtered = restored.books(|provider| provider == Provider::Codex);
+        assert_eq!(filtered.logs[Provider::Codex as usize].len(), 1);
+        assert!(filtered.logs[Provider::Claude as usize].is_empty());
+        fs::remove_file(codex.join("rollout-2026-07-18T100000.jsonl")).unwrap();
+        assert!(restored.scan(Provider::Codex, &codex).changed);
+        let logs = restored.books(|_| true).logs;
+        assert!(logs[Provider::Codex as usize].is_empty());
+        assert_eq!(logs[Provider::Claude as usize].len(), 1);
+        assert_eq!(
+            restored.rows(Provider::Claude),
+            index.rows(Provider::Claude)
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn active_writer_keeps_other_sessions_and_reconciles_concurrent_changes() {
+        let root = std::env::temp_dir().join(format!("usage-scope-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let provider = Provider::Codex;
+        let mut index = UsageIndex::default();
+        let line = serde_json::json!({"timestamp":"2026-07-18T01:00:00Z","payload":{"info":{"last_token_usage":{"total_tokens":10}}}});
+        for subdir in ["day1", "day2"] {
+            write_lines(
+                &root.join(subdir).join("a.jsonl"),
+                std::slice::from_ref(&line),
+            );
+        }
+        index.scan(provider, &root);
+        let active = index.latest[provider as usize].clone().unwrap();
+        let mut file = fs::OpenOptions::new().append(true).open(&active).unwrap();
+        writeln!(file, "{line}").unwrap();
+        write_lines(&root.join("day3/b.jsonl"), std::slice::from_ref(&line));
+        assert!(index.refresh(provider, &root, true, false).unwrap().changed);
+        assert_eq!(index.rows(provider)[0].total_tokens, 30);
+        let deadline = index.reconcile_codex.unwrap();
+        writeln!(file, "{line}").unwrap();
+        assert!(
+            index
+                .refresh(provider, &root, false, false)
+                .unwrap()
+                .activity
+        );
+        assert_eq!(index.reconcile_codex, Some(deadline));
+        index.reconcile_codex = Some(Instant::now());
+        assert!(
+            index
+                .refresh(provider, &root, false, false)
+                .unwrap()
+                .changed
+        );
+        assert_eq!(index.rows(provider)[0].total_tokens, 50);
+        assert!(index.reconcile_codex.is_none());
+        assert!(index.refresh(provider, &root, false, false).is_none());
+        drop(file);
+        fs::remove_file(&active).unwrap();
+        assert!(index.refresh(provider, &root, true, false).unwrap().changed);
+        assert_eq!(index.rows(provider)[0].total_tokens, 20);
         let _ = fs::remove_dir_all(root);
     }
 

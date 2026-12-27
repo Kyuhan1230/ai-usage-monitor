@@ -2,7 +2,7 @@
 
 // 백엔드 구현과 무관하게 동일한 snapshot 계약만 사용한다.
 
-const { stateText, isFresh, limitReading } = window.usageStatusHealth;
+const { isFresh, limitReading } = window.usageStatusHealth;
 const {
   activeProviders,
   providerDecisionCopy,
@@ -13,6 +13,7 @@ const {
 const limitTypes = { codex: ["five_hour", "weekly", "monthly"], claude: ["five_hour", "seven_day"] };
 const ids = [
   "meters",
+  "options",
   "no-provider",
   "no-provider-title",
   "no-provider-detail",
@@ -54,6 +55,7 @@ const ids = [
 ];
 
 for (const [provider, types] of Object.entries(limitTypes)) {
+  ids.push(provider + "-toggle", provider + "-detail");
   for (const type of types) {
     const id = provider + "-" + type.replace("_", "-");
     ids.push(id, id + "-bar", id + "-rate", id + "-row", id + "-timer");
@@ -62,6 +64,23 @@ for (const [provider, types] of Object.entries(limitTypes)) {
 
 const el = Object.fromEntries(ids.map((id) => [id, document.getElementById(id)]));
 
+// Rendering is driven by local invalidations, including changes that only affect
+// another window. Avoid resetting translated text, accessibility nodes or focus.
+const textValues = new WeakMap();
+function textIfChanged(target, value) {
+  if (textValues.get(target) === value) return;
+  textValues.set(target, value);
+  target.textContent = value;
+}
+
+function setHidden(node, hidden) {
+  if (node.hidden !== hidden) node.hidden = hidden;
+}
+
+function setData(node, name, value) {
+  if (node.dataset[name] !== value) node.dataset[name] = value;
+}
+
 function level(percent) {
   if (!Number.isInteger(percent)) {
     return "neutral";
@@ -69,78 +88,95 @@ function level(percent) {
   if (percent <= 10) {
     return "critical";
   }
-  if (percent <= 50) {
+  if (percent <= 20) {
     return "warning";
   }
   return "neutral";
 }
 
-function ageText(state) {
-  const { ageMs, status } = state;
-  if (!Number.isFinite(ageMs)) return "갱신 기록 없음";
-  const minutes = Math.floor(ageMs / 60000);
-  if (minutes < 1) {
-    const stamp = Date.parse(status?.captured_at);
-    return Number.isFinite(stamp) ? `${clock.format(stamp)} 수신` : "방금 갱신";
-  }
-  if (minutes < 60) return `${minutes}분 전 갱신`;
-  if (minutes >= 1440) return `${Math.floor(minutes / 1440)}일 전 갱신`;
-  const hours = Math.floor(minutes / 60);
-  const rest = minutes % 60;
-  return rest ? `${hours}시간 ${rest}분 전 갱신` : `${hours}시간 전 갱신`;
+// A new snapshot is not evidence that the provider sent new limits.
+const idleAfter = 5 * 60 * 1000;
+const english = window.usageLanguage?.readLanguage() === "en";
+// The compact panel has a fixed numeric format in both languages. Avoid
+// loading the locale database on its first frame. The usage day is KST,
+// while reset and reception times are in the user's local clock.
+function twoDigits(n) { return String(n).padStart(2, "0"); }
+function localClock(date) {
+  return twoDigits(date.getHours()) + ":" + twoDigits(date.getMinutes());
 }
-
-const clock = new Intl.DateTimeFormat("en-GB", {
-  hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23",
-});
-const calendar = new Intl.DateTimeFormat("en-GB", {
-  month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
-});
-const tokenFormat = new Intl.NumberFormat("en-US");
-const usageDay = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Seoul" });
+function localStamp(ms) {
+  const date = new Date(ms);
+  return twoDigits(date.getMonth() + 1) + "/" + twoDigits(date.getDate()) + " " + localClock(date);
+}
+function receivedAt(status) {
+  const ms = Date.parse(status?.captured_at);
+  if (!Number.isFinite(ms)) return "";
+  return (english ? "Last received " : "마지막 수신 ") + localStamp(ms);
+}
+function resetLabel(ms, now) {
+  if (!Number.isFinite(ms)) return "";
+  const d = new Date(ms);
+  const today = d.toDateString() === new Date(now).toDateString();
+  const date = today ? localClock(d) : (d.getMonth() + 1) + "/" + d.getDate();
+  return english ? "Resets " + date : date + " 리셋";
+}
+function kstDay(ms) { return Math.floor((ms + 9 * 3600000) / 86400000); }
 
 function renderToday(analytics, provider, now) {
   const count = analytics?.providers?.[provider]?.comparison?.todayTokens;
   const generated = Date.parse(analytics?.generatedAt);
   const show = Number.isSafeInteger(count) && count > 0 && Number.isFinite(generated)
-    && usageDay.format(generated) === usageDay.format(now);
+    && kstDay(generated) === kstDay(now);
   const label = el[`${provider}-today`];
-  label.hidden = !show;
-  label.textContent = show ? `오늘 ${tokenFormat.format(count)} 토큰` : "";
+  setHidden(label, !show);
+  textIfChanged(label, show ? `오늘 ${String(count).replace(/\B(?=(\d{3})+(?!\d))/g, ",")} 토큰` : "");
 }
 
 function nextReset(time) {
   if (!Number.isFinite(time)) return "리셋 정보 없음";
-  const parts = Object.fromEntries(calendar.formatToParts(time).map(part => [part.type, part.value]));
-  return `리셋 ${parts.month}/${parts.day} ${parts.hour}:${parts.minute}`;
+  return (english ? "Resets " : "리셋 ") + localStamp(time);
 }
 
-function renderLimitBar(id, reading) {
+// Cache only displayed primitives, never a mutable snapshot or session text.
+const lastBars = new Map();
+function renderLimitBar(id, reading, now) {
   const row = el[`${id}-row`];
-  row.hidden = !reading;
-  if (!reading) return;
-  const { percent, countdown } = reading;
-  row.dataset.expired = String(percent === null);
-  el[`${id}-timer`].textContent = countdown;
+  const { percent = null, resetMs } = reading || {};
+  const last = lastBars.get(id);
+  const day = Number.isFinite(resetMs) ? new Date(now).toDateString() : "";
+  if (last && last.percent === percent && last.resetMs === resetMs && last.day === day) return;
+  lastBars.set(id, { percent, resetMs, day });
+  setHidden(row, percent === null);
+  // The timer is literal. The translation observer caches titles on translated nodes.
+  const timer = el[id + "-timer"];
+  timer.textContent = percent === null ? "" : resetLabel(resetMs, now);
+  timer.title = percent !== null && Number.isFinite(resetMs) ? nextReset(resetMs) : "";
   el[id].textContent = percent === null ? "—" : `${percent}%`;
   el[id].dataset.level = level(percent);
   const bar = el[`${id}-bar`];
-  bar.hidden = percent === null;
+  setHidden(bar, percent === null);
   bar.style.setProperty("--pct", percent ?? 0);
   if (percent === null) {
     bar.removeAttribute("aria-valuenow");
     bar.removeAttribute("aria-valuetext");
   } else {
     bar.setAttribute("aria-valuenow", String(percent));
-    bar.setAttribute("aria-valuetext", `${percent}% 남음`);
+    bar.setAttribute("aria-valuetext", english ? percent + "% remaining" : `${percent}% 남음`);
   }
 }
 
-function renderLimitRate(id, limit, fresh) {
+function renderLimitRate(id, limit, fresh, type) {
   const rate = limit?.depletionRatePercentPerHour;
   const show = fresh && Number.isFinite(rate);
-  el[id].hidden = !show;
-  el[id].textContent = show ? `시간당 ${rate}%p` : "";
+  setHidden(el[id], !show);
+  if (!show) return;
+  const name = {
+    five_hour: english ? "5h" : "5시간",
+    weekly: english ? "Week" : "주간",
+    seven_day: english ? "Week" : "주간",
+    monthly: english ? "Month" : "월간",
+  }[type];
+  textIfChanged(el[id], name + " " + (english ? rate + "pp/h" : `시간당 ${rate}%p`));
 }
 
 function renderProviderDecision(provider, snapshot, current, needsApproval) {
@@ -157,71 +193,81 @@ function renderProviderDecision(provider, snapshot, current, needsApproval) {
         ? "세션 기록은 자동 반영됩니다. CLI 조회는 파일 확인이 필요합니다."
         : "새 사용 기록이 도착하면 자동으로 반영됩니다.";
   }
-  container.dataset.tone = copy.tone;
-  if (status.textContent !== copy.status) status.textContent = copy.status;
-  if (action.textContent !== copy.action) action.textContent = copy.action;
+  setData(container, "tone", copy.tone);
+  textIfChanged(status, copy.status);
+  textIfChanged(action, copy.action);
 }
 
 // 인증 판정이 흔들려도 카드를 지우지 않는다. 대신 무엇을 확인하지 못했는지 카드 안에서 밝힌다.
 function renderAuthNotice(snapshot, provider) {
   const { degraded, reason } = providerPresentation(snapshot, provider);
   const card = document.querySelector(`[data-tool="${provider}"]`);
-  el[`${provider}-auth-notice`].hidden = !degraded;
-  card.dataset.degraded = degraded ? "true" : "false";
+  setHidden(el[`${provider}-auth-notice`], !degraded);
+  setData(card, "degraded", String(degraded));
   if (degraded) {
-    el[`${provider}-auth-notice-text`].textContent = providerAuthNotice(provider, reason);
+    textIfChanged(el[`${provider}-auth-notice-text`], providerAuthNotice(provider, reason));
   }
 }
 
 let savingAuto = false;
 let opacityTimer = null;
+let followHeight = true;
+let sizeObserver;
+function fitContent() {
+  if (!followHeight || sizeObserver || typeof ResizeObserver !== "function") return;
+  sizeObserver = new ResizeObserver(([entry]) => {
+    if (document.hidden || !followHeight) return;
+    const height = Math.ceil(entry.target.getBoundingClientRect().height);
+    if (height > 0) window.usageApp.fitCompact(height).catch(() => {});
+  });
+  sizeObserver.observe(document.querySelector(".shell"));
+}
 
 function renderProvider(snapshot, provider, now) {
   renderToday(snapshot.analytics, provider, now);
   const state = snapshot[provider];
   const limits = snapshot.analytics?.providers?.[provider]?.limits;
   const freshnessMs = snapshot.capture[`${provider}FreshnessMs`];
-  const fresh = state.connected && isFresh(state.ageMs, freshnessMs);
+  const fresh = state.connected && state.ageMs < idleAfter && isFresh(state.ageMs, freshnessMs);
   let available = false;
   let reset = Infinity;
   for (const type of limitTypes[provider]) {
     const id = `${provider}-${type.replace("_", "-")}`;
     const reading = limitReading(state.limits[type], now);
-    renderLimitBar(id, reading);
+    renderLimitBar(id, reading, now);
     if (!reading || reading.percent === null) {
-      el[`${id}-rate`].hidden = true;
+      setHidden(el[`${id}-rate`], true);
       continue;
     }
     if (Number.isFinite(reading.resetMs)) reset = Math.min(reset, reading.resetMs);
     available = true;
-    renderLimitRate(`${id}-rate`, limits?.[type], fresh);
+    renderLimitRate(`${id}-rate`, limits?.[type], fresh, type);
   }
   const current = fresh && available;
   const running = snapshot.refresh?.running?.includes(provider);
   const error = snapshot.refresh?.errors?.[provider];
   const needsApproval = !running && !current && error === "cli_approval_required";
-  const label = el[`${provider}-state`];
-  label.hidden = needsApproval;
-  el[`${provider}-approval`].hidden = !needsApproval;
-  document.querySelector(`[data-tool="${provider}"]`).dataset.old = String(!current);
-  const text = stateText({
-    connected: state.connected, ageMs: state.ageMs, staleText: "오래됨",
-    captureState: state.status?.capture?.state, freshnessMs,
-  });
-  if (running) {
-    label.dataset.state = "running";
-    label.textContent = "갱신 중";
-  } else if (current) {
-    const source = state.status?.source;
-    label.dataset.state = "live";
-    label.textContent = source === "codex_session" || source === "claude_statusline_hook"
-      ? "세션 수신" : text;
-  } else {
-    label.dataset.state = error ? "failed" : "idle";
-    label.textContent = error ? "갱신 실패" : !available ? "수신 대기" : text;
-  }
-  el[`${provider}-reset`].textContent = nextReset(reset);
-  el[`${provider}-stamp`].textContent = ageText(state);
+  const failed = !running && !!error && !needsApproval && !current;
+  const card = document.querySelector(`[data-tool="${provider}"]`);
+  const label = el[provider + "-state"];
+  setData(card, "old", String(!current));
+  setHidden(el[provider + "-approval"], !needsApproval);
+  // A missing optional CLI approval must not turn a quiet session into an error.
+  const off = !snapshot.monitoring?.enabled;
+  const badAuth = card.dataset.degraded === "true" && !current;
+  const text = running && !current ? (available ? "갱신 중 · 이전 값" : "갱신 중")
+    : failed ? (available ? "조회 실패 · 이전 값" : "갱신 실패")
+    : badAuth ? (available ? "연결 확인 · 이전 값" : "연결 확인")
+    : off ? (!current && available ? "자동 갱신 꺼짐 · 이전 값" : "자동 갱신 꺼짐")
+    : current ? ""
+    : available ? "이전 값" : "수신 대기";
+  setData(label, "state", running ? "running" : failed ? "failed" : current ? "live" : "idle");
+  textIfChanged(label, text);
+  const stamp = receivedAt(state.status);
+  textIfChanged(el[provider + "-stamp"], stamp);
+  setHidden(el[provider + "-stamp"], !stamp);
+  setHidden(el[provider + "-reset"], !Number.isFinite(reset));
+  textIfChanged(el[provider + "-reset"], nextReset(reset));
   renderProviderDecision(provider, snapshot, current, needsApproval);
 }
 
@@ -232,7 +278,7 @@ function render(snapshot) {
   }
   if (!savingAuto) {
     el["auto-refresh"].checked = Boolean(snapshot.monitoring?.enabled);
-    el["auto-refresh"].disabled = false;
+    if (el["auto-refresh"].disabled) el["auto-refresh"].disabled = false;
   }
   const providers = activeProviders(snapshot);
   const hidden = Array.isArray(snapshot.hiddenProviders) ? snapshot.hiddenProviders : [];
@@ -243,21 +289,22 @@ function render(snapshot) {
   }
   const hasCodex = providers.includes("codex");
   const hasClaude = providers.includes("claude");
-  document.querySelector('[data-tool="codex"]').hidden = !hasCodex;
-  document.querySelector('[data-tool="claude"]').hidden = !hasClaude;
+  setHidden(document.querySelector('[data-tool="codex"]'), !hasCodex);
+  setHidden(document.querySelector('[data-tool="claude"]'), !hasClaude);
   renderAuthNotice(snapshot, "codex");
   renderAuthNotice(snapshot, "claude");
-  el.meters.hidden = !providers.length;
-  el["no-provider"].hidden = providers.length > 0;
+  setHidden(el.meters, !providers.length);
+  setHidden(el["no-provider"], providers.length > 0);
   const allHidden = hidden.includes("codex") && hidden.includes("claude");
   const loading = !allHidden && snapshot.refresh?.state === "running";
-  el["no-provider-title"].textContent = loading ? "사용량 확인 중" : allHidden ? "표시할 도구가 없습니다." : "연결된 도구가 없습니다.";
-  el["no-provider-detail"].textContent = allHidden
-    ? "위에서 표시할 도구를 선택하세요."
-    : loading ? "확인한 도구부터 표시합니다." : "Setup에서 Codex 또는 Claude Code에 로그인한 뒤 사용량을 확인하세요.";
-  // 열 수는 표시 대상 공급자 수에서 파생한다. 한쪽이 빈 2열 그리드를 남기지 않는다.
-  el.meters.dataset.providerCount = String(providers.length);
+  textIfChanged(el["no-provider-title"], loading ? "사용량 확인 중" : allHidden ? "표시할 도구가 없습니다." : "연결된 도구가 없습니다.");
+  textIfChanged(el["no-provider-detail"], allHidden
+    ? "더보기에서 표시할 도구를 선택하세요."
+    : loading ? "확인한 도구부터 표시합니다." : "Setup에서 Codex 또는 Claude Code에 로그인한 뒤 사용량을 확인하세요.");
 
+  if (el.meters.dataset.providerCount !== String(providers.length)) el.meters.dataset.providerCount = String(providers.length);
+
+  fitContent();
   const now = Date.now();
   for (const provider of providers) renderProvider(snapshot, provider, now);
   el["always-on-top"].checked = Boolean(snapshot.window.alwaysOnTop);
@@ -331,7 +378,12 @@ el["resize-grip"].addEventListener("pointerdown", (event) => {
     return;
   }
   event.preventDefault();
+  followHeight = false;
+  sizeObserver?.disconnect();
   window.usageApp.startResize().catch(() => {});
+});
+el.options.addEventListener("click", event => {
+  if (event.target.closest("button")) el.options.hidePopover?.();
 });
 el["open-setup"].addEventListener("click", () => window.usageApp.openSetup());
 // 경고를 봤을 때 바로 조치할 수 있어야 한다. 로그인은 Setup에서만 실행한다.
@@ -341,12 +393,12 @@ el["open-insights"].addEventListener("click", () => window.usageApp.openInsights
 el["open-details"].addEventListener("click", () => window.usageApp.openDetails());
 for (const provider of ["codex", "claude"]) {
   el[provider + "-approval"].addEventListener("click", () => window.usageApp.openSetup());
-  const decision = el[`${provider}-decision`];
-  decision.addEventListener("click", () => window.usageApp.openInsights(provider));
-  decision.addEventListener("keydown", (event) => {
-    if (event.key === "Enter" || event.key === " ") {
-      event.preventDefault();
-      window.usageApp.openInsights(provider);
-    }
+  const toggle = el[provider + "-toggle"];
+  const detail = el[provider + "-detail"];
+  detail.hidden = true;
+  toggle.addEventListener("click", () => {
+    detail.hidden = !detail.hidden;
+    toggle.setAttribute("aria-expanded", String(!detail.hidden));
   });
+  el[`${provider}-decision`].addEventListener("click", () => window.usageApp.openInsights(provider));
 }

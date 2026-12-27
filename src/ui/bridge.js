@@ -24,8 +24,10 @@ function watchUsage(render, { button, onError, interval = 30000, initial = true 
   let dirty = false;
   let collecting = false;
   const label = button?.textContent;
+  let lastBusy;
   function busy(running) {
-    if (!button) return;
+    if (!button || (running === lastBusy && button.disabled === running)) return;
+    lastBusy = running;
     button.disabled = running;
     button.setAttribute("aria-busy", String(running));
     button.textContent = running ? "갱신 중" : label;
@@ -96,6 +98,7 @@ window.usageApp = {
   setOpacity: (value) => invoke("set_opacity", { value }),
   minimize: () => invoke("minimize_window"),
   close: () => invoke("close_window"),
+  fitCompact: (height) => invoke("fit_compact", { height }),
   startResize: () => window.__TAURI__.window.getCurrentWindow().startResizeDragging("SouthEast"),
   openCompact: () => invoke("show_window", { label: "compact" }),
   openDetails: () => invoke("show_window", { label: "details" }),

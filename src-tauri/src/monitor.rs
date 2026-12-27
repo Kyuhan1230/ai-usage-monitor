@@ -1,9 +1,9 @@
 //! One worker owns the session index and the refresh queue for every window.
 //! Slow provider commands run independently and post their results back here.
 use crate::activity::Watch;
-use crate::analytics::{STATUS_FRESHNESS_MS, build_analytics};
+use crate::analytics::{LimitHistory, STATUS_FRESHNESS_MS, build_analytics};
 use crate::collector::{capture_claude, capture_codex, captured_ms, is_newer};
-use crate::storage::{append_history_if_changed, data_dir, read_history, read_json, write_json};
+use crate::storage::{append_history_if_changed, data_dir, read_json, write_json};
 use crate::usage::{Provider, UsageIndex};
 use crate::{
     ACTIVITY_CHECK_INTERVAL, AUTO_REFRESH_COOLDOWN_MS, CODEX_REFRESH_INTERVAL, RuntimeState,
@@ -17,6 +17,8 @@ use tauri::{AppHandle, Emitter, Manager};
 
 pub enum Request {
     Preferences,
+    #[cfg(windows)]
+    Activity,
     Focus(bool),
     Manual(Sender<()>),
     Finished(Provider, Result<Value, String>),
@@ -54,6 +56,8 @@ pub fn refresh(app: &AppHandle) -> Result<(), String> {
 #[derive(Default)]
 struct Track {
     watch: Watch,
+    #[cfg(windows)]
+    wake: Option<crate::activity::Wake>,
     status: Option<Value>,
     modified: Option<SystemTime>,
     at_launch: Option<SystemTime>,
@@ -187,36 +191,37 @@ fn publish(app: &AppHandle, tracks: &[Track; 2]) {
     let _ = app.emit("usage-changed", ());
 }
 
-fn rebuild(app: &AppHandle, index: &UsageIndex, tracks: &[Track; 2]) {
+fn rebuild(
+    app: &AppHandle,
+    index: &UsageIndex,
+    tracks: &[Track; 2],
+    history: &mut LimitHistory,
+    force: bool,
+) {
     let directory = data_dir();
     let visible = |provider: Provider| tracks[provider as usize].visible;
     *app.state::<RuntimeState>()
         .project_books
         .lock()
-        .expect("projects") = Some(std::sync::Arc::new(index.books(visible)));
+        .expect("projects") = index
+        .projects_ready()
+        .then(|| std::sync::Arc::new(index.books(visible)));
     let rows: Vec<_> = Provider::ALL
         .into_iter()
         .filter(|&p| visible(p))
         .flat_map(|p| index.rows(p).iter().cloned())
         .collect();
-    let mut history = read_history(&directory.join("history"), 30);
-    history.retain(|record| {
-        record
-            .get("source")
-            .or_else(|| record.get("capture_method"))
-            .and_then(Value::as_str)
-            .is_some_and(|source| {
-                Provider::ALL
-                    .into_iter()
-                    .any(|p| visible(p) && source.contains(p.name()))
-            })
-    });
+    history.refresh(
+        &directory.join("history"),
+        Provider::ALL.map(visible),
+        force,
+    );
     let current = tracks
         .iter()
         .filter(|track| track.visible)
         .filter_map(|track| track.status.as_ref())
         .collect::<Vec<_>>();
-    let report = build_analytics(&history, &current, &rows, crate::datetime::now_ms());
+    let report = build_analytics(history, &current, &rows, crate::datetime::now_ms());
     if write_json(&directory.join("analytics.json"), &report).is_ok() {
         notify_alerts(app, &report);
     }
@@ -228,6 +233,7 @@ fn run(app: AppHandle, rx: Receiver<Request>) {
     let mut enabled = false;
     let mut focused = false;
     let mut index = None;
+    let mut history = LimitHistory::default();
     let cache = data_dir().join("token-usage-cache.json");
     let mut saved = Instant::now();
     let mut tray = Instant::now();
@@ -250,11 +256,23 @@ fn run(app: AppHandle, rx: Receiver<Request>) {
                         track.watch = Watch::default();
                         track.pending = None;
                     }
+                    #[cfg(windows)]
+                    if !enabled || !track.visible {
+                        track.wake = None;
+                    } else if track.wake.is_none()
+                        && let Some(tx) = app.state::<RuntimeState>().monitor.get().cloned()
+                    {
+                        track.wake = crate::activity::Wake::start(&provider.root(), move || {
+                            let _ = tx.try_send(Request::Activity);
+                        });
+                    }
                     track.reload(provider, true);
                 }
                 check_stale = focused;
                 changed = true;
             }
+            #[cfg(windows)]
+            Some(Request::Activity) => {}
             Some(Request::Focus(value)) => {
                 focused = value;
                 check_stale = value;
@@ -285,6 +303,18 @@ fn run(app: AppHandle, rx: Receiver<Request>) {
         }
 
         let maintenance = tray.elapsed() >= Duration::from_secs(30);
+        let mut hydrate = false;
+        if enabled || manual {
+            let current = index.get_or_insert_with(|| UsageIndex::summary(&cache));
+            if !current.projects_ready() && (manual || app.get_webview_window("details").is_some())
+            {
+                // The worker is the sole index owner. Publish every visible
+                // provider together, even if no token totals changed.
+                current.enable_projects();
+                hydrate = true;
+                analyze = true;
+            }
+        }
         for provider in Provider::ALL {
             let track = &mut tracks[provider as usize];
             if !track.visible {
@@ -298,16 +328,13 @@ fn run(app: AppHandle, rx: Receiver<Request>) {
                 continue;
             }
             let root = provider.root();
-            if (enabled
-                && (track.watch.due(&root)
-                    || index
-                        .as_ref()
-                        .is_some_and(|i: &UsageIndex| i.latest_changed(provider))))
-                || manual
-                || preferences
+            let notified = enabled && track.watch.due(&root);
+            let Some(index) = index.as_mut() else {
+                continue;
+            };
+            if let Some(scan) =
+                index.refresh(provider, &root, notified, manual || preferences || hydrate)
             {
-                let index = index.get_or_insert_with(|| UsageIndex::load(&cache));
-                let scan = index.scan(provider, &root);
                 analyze |= scan.changed || manual || preferences;
                 if enabled && scan.activity && !preferences && !track.running {
                     // Give the local token event / statusLine a chance to arrive first.
@@ -347,7 +374,13 @@ fn run(app: AppHandle, rx: Receiver<Request>) {
         }
         if let Some(current) = &mut index {
             if analyze {
-                rebuild(&app, current, &tracks);
+                rebuild(
+                    &app,
+                    current,
+                    &tracks,
+                    &mut history,
+                    manual || preferences || maintenance,
+                );
                 changed = true;
             }
             if saved.elapsed() >= Duration::from_secs(60) || manual || !enabled {
@@ -357,6 +390,7 @@ fn run(app: AppHandle, rx: Receiver<Request>) {
         }
         if !enabled && waiters.is_empty() {
             index = None;
+            history = LimitHistory::default();
         }
         if changed {
             publish(&app, &tracks);
@@ -371,7 +405,14 @@ fn run(app: AppHandle, rx: Receiver<Request>) {
                 let _ = done.send(());
             }
         }
-        request = match rx.recv_timeout(ACTIVITY_CHECK_INTERVAL) {
+        // Settings and manual refresh arrive via the channel. When monitoring
+        // is disabled there is no session writer to poll every half second.
+        let timeout = if enabled {
+            ACTIVITY_CHECK_INTERVAL
+        } else {
+            Duration::from_secs(30)
+        };
+        request = match rx.recv_timeout(timeout) {
             Ok(request) => Some(request),
             Err(mpsc::RecvTimeoutError::Timeout) => None,
             Err(mpsc::RecvTimeoutError::Disconnected) => break,

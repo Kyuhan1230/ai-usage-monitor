@@ -1,24 +1,24 @@
 :root,
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --bg: #12151c;
-  --panel: #1b202a;
-  --panel-2: #202734;
-  --text: #eef2f8;
-  --muted: #9ba7b8;
-  --line: #303848;
-  --accent: #8bc8ff;
-  --codex: #54c7c1;
+  --bg: #191a1c;
+  --panel: #222427;
+  --panel-2: #2a2c30;
+  --text: #f3f3f4;
+  --muted: #a8abb2;
+  --line: #35373b;
+  --accent: #afc5ff;
+  --codex: #9ab7f6;
   --claude: #d97757;
   --ok: #78c69b;
   --warn: #f0bd58;
   --bad: #f07878;
   --critical: #f07878;
   --danger: #f09a9a;
-  --bar-track: #29313f;
-  --bar-fill: #697587;
-  --hover: #273141;
-  --focus: #8bc8ff;
+  --bar-track: #37393d;
+  --bar-fill: #e3e5ea;
+  --hover: #2b2d31;
+  --focus: #afc5ff;
   --page-padding: clamp(14px, 3vw, 20px);
   --card-padding: 12px;
   --card-radius: 7px;
@@ -27,24 +27,24 @@
 
 :root[data-theme="light"] {
   color-scheme: light;
-  --bg: #f4f6f8;
+  --bg: #fbfbfa;
   --panel: #ffffff;
-  --panel-2: #eef1f4;
-  --text: #18212d;
-  --muted: #596779;
-  --line: #c8d0da;
-  --accent: #176da8;
-  --codex: #087b77;
-  --claude: #a94325;
+  --panel-2: #eff0f2;
+  --text: #212226;
+  --muted: #62646c;
+  --line: #dddfe3;
+  --accent: #294fba;
+  --codex: #3860bc;
+  --claude: #ba4b2a;
   --ok: #23744c;
   --warn: #946000;
   --bad: #b4232d;
   --critical: #b4232d;
   --danger: #b4232d;
-  --bar-track: #dce2e8;
-  --bar-fill: #7d8997;
-  --hover: #e7ebef;
-  --focus: #176da8;
+  --bar-track: #dedfe3;
+  --bar-fill: #363940;
+  --hover: #eff0f3;
+  --focus: #294fba;
   --page-padding: clamp(14px, 3vw, 20px);
   --card-padding: 12px;
   --card-radius: 7px;
@@ -53,9 +53,6 @@
 
 :root[data-theme="light"] .decision-strip[data-tone="warning"],
 :root[data-theme="light"] .decision-strip[data-tone="critical"],
-:root[data-theme="light"] .decision-panel,
-:root[data-theme="light"] .decision-panel.warning,
-:root[data-theme="light"] .decision-panel.critical,
 :root[data-theme="light"] .analysis-details {
   background: var(--panel);
 }
@@ -67,4 +64,15 @@
 :root[data-theme="light"] tbody tr:hover,
 :root[data-theme="light"] pre {
   background: var(--hover);
+}
+
+:root {
+  --reading-font: "Segoe UI Variable Text", "Segoe UI", "Noto Sans KR", "Malgun Gothic", sans-serif;
+  --number-font: "Segoe UI Variable Display", "Segoe UI", "Noto Sans KR", sans-serif;
+}
+body { font-family: var(--reading-font); font-variant-numeric: tabular-nums; }
+button, input, select, textarea { font-family: inherit; }
+button:enabled:active { filter: brightness(.9); }
+@media (prefers-reduced-motion: no-preference) {
+  button, summary { transition: background-color 120ms ease-out, color 120ms ease-out; }
 }

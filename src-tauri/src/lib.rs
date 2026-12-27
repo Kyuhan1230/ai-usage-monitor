@@ -40,6 +40,7 @@ struct RuntimeState {
     window: Mutex<WindowState>,
     provider_auth: Mutex<ProviderAuthCache>,
     last_alert_signature: Mutex<String>,
+    last_tray: Mutex<Option<tray_usage::TrayUsage>>,
 }
 
 #[derive(Clone, Default)]
@@ -69,6 +70,7 @@ impl Default for RuntimeState {
             }),
             provider_auth: Mutex::new(ProviderAuthCache::default()),
             last_alert_signature: Mutex::new(stored_notification_signature()),
+            last_tray: Mutex::default(),
         }
     }
 }
@@ -726,6 +728,26 @@ fn set_opacity(app: AppHandle, value: f64) -> Result<Value, String> {
     Ok(snapshot_value(&app))
 }
 
+// Only the frameless summary may fit its own height. Keep the user's width.
+#[tauri::command]
+async fn fit_compact(window: WebviewWindow, height: f64) -> Result<(), String> {
+    require_window(&window, &["compact"])?;
+    if !height.is_finite() {
+        return Err("invalid height".into());
+    }
+    if window.is_minimized().map_err(|e| e.to_string())? {
+        return Ok(());
+    }
+    let scale = window.scale_factor().map_err(|e| e.to_string())?;
+    let mut size = window.inner_size().map_err(|e| e.to_string())?;
+    let requested = (height.clamp(160.0, 520.0) * scale).ceil() as u32;
+    if size.height != requested {
+        size.height = requested;
+        window.set_size(size).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 #[tauri::command]
 fn minimize_window(window: WebviewWindow) -> Result<(), String> {
     window.minimize().map_err(|error| error.to_string())
@@ -927,10 +949,10 @@ fn create_secondary_window(app: &AppHandle, label: &str) -> Result<WebviewWindow
         "compact" => (
             "compact.html",
             "Codex Claude Usage",
-            560.0,
+            448.0,
+            244.0,
             320.0,
-            340.0,
-            320.0,
+            160.0,
             false,
         ),
         "insights" => (
@@ -1189,7 +1211,12 @@ fn update_usage_tray(app: &AppHandle) {
     let codex = read_json(&directory.join("status.json"));
     let claude = read_json(&directory.join("claude-status.json"));
     let usage = tray_usage::select_usage(codex.as_ref(), claude.as_ref(), &hidden_providers());
-    if let Some(percent) = usage.percent {
+    let state = app.state::<RuntimeState>();
+    // Do not hold a lock while dispatching calls to the window thread.
+    if state.last_tray.lock().expect("tray state").as_ref() == Some(&usage) {
+        return;
+    }
+    let icon = if let Some(percent) = usage.percent {
         let mut pixels = tray_usage::render_percent(percent);
         if usage.stale {
             for pixel in pixels.as_chunks_mut::<4>().0 {
@@ -1198,12 +1225,13 @@ fn update_usage_tray(app: &AppHandle) {
                 }
             }
         }
-        let _ = tray.set_icon(Some(tauri::image::Image::new_owned(pixels, 32, 32)));
-    } else if let Some(icon) = app.default_window_icon() {
-        let _ = tray.set_icon(Some(icon.clone()));
-    }
+        Some(tauri::image::Image::new_owned(pixels, 32, 32))
+    } else {
+        app.default_window_icon().cloned()
+    };
     let tooltip: String = usage.tooltip.chars().take(120).collect();
-    let _ = tray.set_tooltip(Some(tooltip));
+    let applied = tray.set_icon(icon).is_ok() && tray.set_tooltip(Some(tooltip)).is_ok();
+    *state.last_tray.lock().expect("tray state") = applied.then_some(usage);
 }
 
 #[tauri::command]
@@ -1320,10 +1348,8 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             build_tray(app)?;
-            update_usage_tray(app.handle());
-            taskbar_widget::start(app.handle().clone());
-            start_activity_monitor(app.handle().clone());
-            start_update_monitor(app.handle().clone());
+            // Let WebView2 create the requested foreground window first.
+            // The widget and index can start afterwards without a fixed delay.
             if !std::env::args().any(|argument| argument == "--background") {
                 let first_window = if onboarding_complete() {
                     "compact"
@@ -1332,6 +1358,10 @@ pub fn run() {
                 };
                 show_window_by_label(app.handle(), first_window).map_err(std::io::Error::other)?;
             }
+            update_usage_tray(app.handle());
+            start_activity_monitor(app.handle().clone());
+            taskbar_widget::start(app.handle().clone());
+            start_update_monitor(app.handle().clone());
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -1364,6 +1394,7 @@ pub fn run() {
             set_activity_monitoring,
             set_always_on_top,
             set_opacity,
+            fit_compact,
             minimize_window,
             close_window,
             show_window,

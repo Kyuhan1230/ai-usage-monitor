@@ -176,12 +176,17 @@ pub fn start(app: tauri::AppHandle) {
             }
             // Explorer may raise the taskbar at any time, even above a topmost
             // window. Restore the order promptly, but only when it is wrong.
-            for _ in 0..10 {
+            for _ in 0..4 {
                 if shown && let Ok(widget) = window.hwnd() {
                     unsafe {
                         if let Ok(shell) = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) {
                             let mut current = widget;
-                            while let Ok(previous) = GetWindow(current, GW_HWNDPREV) {
+                            // A changing Z order can revisit a window. Keep
+                            // this inexpensive even while Explorer restarts.
+                            for _ in 0..256 {
+                                let Ok(previous) = GetWindow(current, GW_HWNDPREV) else {
+                                    break;
+                                };
                                 if previous == shell {
                                     let _ = SetWindowPos(
                                         widget,
@@ -202,7 +207,7 @@ pub fn start(app: tauri::AppHandle) {
                         }
                     }
                 }
-                std::thread::sleep(std::time::Duration::from_millis(200));
+                std::thread::sleep(std::time::Duration::from_millis(500));
             }
             if app.get_webview_window("taskbar-widget").is_none() {
                 break;

@@ -485,6 +485,8 @@ pub struct Query {
     pub only_flagged: bool,
     pub project_page: usize,
     pub task_page: usize,
+    // A drill-down refers to an existing session by its opaque id, never a path.
+    pub focus_task: Option<(u32, Option<i64>)>,
     pub reveal: bool,
     pub search: String,
 }
@@ -609,8 +611,22 @@ impl Books {
                 .then_with(|| a.number.cmp(&b.number))
                 .then_with(|| sa.cmp(sb))
         });
-        let start = offset(q.project_page, groups.len());
-        let task_start = offset(q.task_page, tasks.len());
+        let mut start = offset(q.project_page, groups.len());
+        let mut task_start = offset(q.task_page, tasks.len());
+        if let (Group::Session, Some(id), Some((number, at))) =
+            (q.group, q.directory.as_deref(), q.focus_task)
+        {
+            // Locate the example only after applying the provider, date and privacy filters.
+            if let Some(index) = tasks
+                .iter()
+                .position(|(_, t, session)| *session == id && t.number == number && t.at == at)
+            {
+                task_start = index / PAGE * PAGE;
+                if let Some(index) = groups.iter().position(|(dir, _)| dir.key == id) {
+                    start = index / PAGE * PAGE;
+                }
+            }
+        }
         let projects = groups.iter().skip(start).take(PAGE).map(|(dir,t)|json!({
             "key":dir.key,"name":label(dir,q.reveal),"tokens":t.sum(),"codex":t.tokens[0],"claude":t.tokens[1],
             "count":t.count,"flagged":t.flagged
