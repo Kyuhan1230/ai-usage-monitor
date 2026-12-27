@@ -9,7 +9,16 @@ window.usageReview = function usageReview({query,t,n,english,time,node,folder}) 
   const copy = $("copy-review");
   const setup = $("review-setup");
   const status = $("review-status");
-  let epoch = 0, draft = null, running = false;
+  let epoch = 0, draft = null, running = false, recent = null;
+  // One response in this window only. Compare the full local snapshot, including
+  // private labels, without putting those labels in the outbound prompt.
+  function sameReview(a,b) {
+    return a && a.prompt === b.prompt && a.scope === b.scope && a.local === b.local;
+  }
+  function showAnswer(answer){
+    $("review-answer").textContent = answer;
+    $("review-result").hidden = false;
+  }
   const visible = () => document.querySelectorAll("#project-list .pick input");
   $("clear-review").textContent = t("해제","Clear");
   $("close-review").textContent = t("닫기","Close");
@@ -110,6 +119,7 @@ window.usageReview = function usageReview({query,t,n,english,time,node,folder}) 
     if (box.open) box.close();
     discard();
     picked.clear();
+    recent = null;
     sync();
   }
   $("clear-review").onclick = reset;
@@ -132,11 +142,14 @@ window.usageReview = function usageReview({query,t,n,english,time,node,folder}) 
       $("review-groups").replaceChildren(...response.groups.map(groupView));
       $("review-prompt").textContent = response.prompt;
       $("review-payload").hidden = false;
-      draft = response;
-      run.disabled = !response.ready;
+      draft = {...response,scope:JSON.stringify([group,provider,days,[...picked]]),local:JSON.stringify(response.groups)};
+      const reuse = sameReview(recent,draft) && performance.now()-recent.at < 600000;
+      if (reuse) showAnswer(recent.answer);
+      run.disabled = !response.ready || reuse;
       copy.disabled = false;
       setup.hidden = response.ready;
-      status.textContent = response.ready ? t("아직 전송하지 않았습니다.","Nothing has been sent.")
+      status.textContent = reuse ? t("같은 기록의 최근 답변입니다. 다시 요청하지 않았습니다.","Reused the recent answer. No new request.")
+        : response.ready ? t("여기까지 추가 토큰 0개 · Codex 요청은 선택 사항입니다.","No tokens used. Asking Codex is optional.")
         : response.codexHidden ? t("설정에서 Codex 표시를 켜세요.","Enable Codex in setup.")
         : t("직접 요청하려면 설정에서 Codex CLI를 승인한 뒤 다시 여세요. 요청문을 복사해 직접 사용할 수도 있습니다.","Approve the Codex CLI in setup and reopen, or copy the request.");
     } catch {
@@ -170,8 +183,8 @@ window.usageReview = function usageReview({query,t,n,english,time,node,folder}) 
     try {
       const answer = await window.usageApp.requestReview(draft.id);
       if (stamp!==epoch || !box.open) return;
-      $("review-answer").textContent = answer;
-      $("review-result").hidden = false;
+      recent = {prompt:draft.prompt,scope:draft.scope,local:draft.local,at:performance.now(),answer};
+      showAnswer(answer);
       status.textContent=t("분석이 끝났습니다. 제안을 검토한 뒤 적용하세요.","Review complete. Check suggestions before acting.");
       $("review-result").scrollIntoView({block:"start"});
     } catch (error) {

@@ -3,6 +3,8 @@
 use crate::usage::UsageRow;
 #[path = "review.rs"]
 pub mod review;
+#[path = "savings.rs"]
+mod savings;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -474,6 +476,8 @@ pub enum Group {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Query {
     #[serde(default)]
+    pub savings: bool,
+    #[serde(default)]
     pub group: Group,
     pub provider: String,
     pub days: u16,
@@ -542,6 +546,9 @@ impl Books {
             || q.directory.as_ref().is_some_and(|v| v.len() > 24)
         {
             return Err("잘못된 프로젝트 필터입니다.".into());
+        }
+        if q.savings {
+            return Ok(self.savings(q, hidden, now_ms));
         }
         let in_period = period(q.days, now_ms);
         let mut groups = HashMap::<&str, (&Directory, Totals)>::new();

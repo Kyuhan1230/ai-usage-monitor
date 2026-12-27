@@ -8,6 +8,8 @@ const PROVIDER_LABELS = { codex: "Codex", claude: "Claude" };
 let allRows = [];
 let selectedProvider = "all";
 let lastRows = "";
+let lastProviders = "";
+let latestSnapshot = null;
 const numberFormat = new Intl.NumberFormat(window.usageLanguage.locale());
 
 function formatNumber(value) {
@@ -73,17 +75,30 @@ function renderFilters(snapshot) {
     button.textContent = provider === "all" ? "전체" : PROVIDER_LABELS[provider];
     button.addEventListener("click", () => {
       selectedProvider = provider;
-      renderFilters(snapshot);
-      renderRows();
-      window.usageProjects.update(selectedProvider, snapshot);
+      for (const filter of toolbar.children) {
+        const active = filter.dataset.provider === selectedProvider;
+        filter.classList.toggle("is-active",active);
+        filter.setAttribute("aria-pressed",String(active));
+      }
+      if (!document.getElementById("models-view").hidden) renderRows();
+      window.usageProjects.update(selectedProvider, latestSnapshot);
     });
     toolbar.appendChild(button);
   }
 }
 
+// Don't rebuild a hidden table or replace focused filters on each token event.
+document.getElementById("show-models").addEventListener("click", renderRows);
 function render(snapshot) {
+  latestSnapshot = snapshot;
   const analytics = snapshot.analytics;
   const providers = detailProviders(snapshot);
+  const members = providers.join(",");
+  if (lastProviders !== members || !lastRows) {
+    renderFilters(snapshot);
+    lastProviders = members;
+    document.getElementById("rows").replaceChildren();
+  }
   const rows = analytics && analytics.usage && Array.isArray(analytics.usage.rows)
     ? analytics.usage.rows.filter((row) => providers.includes(row.provider))
     : [];
@@ -91,8 +106,7 @@ function render(snapshot) {
   if (signature !== lastRows) {
     lastRows = signature;
     allRows = rows;
-    renderFilters(snapshot);
-    renderRows();
+    if (!document.getElementById("models-view").hidden) renderRows();
   }
   window.usageProjects.update(selectedProvider, snapshot);
 }
@@ -101,6 +115,9 @@ window.usageApp.watchUsage(render, {
   button: document.getElementById("refresh"),
   onError() {
     lastRows = "";
+    allRows = [];
+    document.getElementById("rows").replaceChildren();
+    document.querySelector(".toolbar").replaceChildren();
     window.usageProjects.error();
     document.getElementById("summary").textContent = "사용량을 갱신하지 못했습니다.";
   },

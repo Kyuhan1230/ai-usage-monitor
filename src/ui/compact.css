@@ -515,7 +515,17 @@ h1 {
 
 .actions button {
   flex: 1;
-  padding: 0 8px;
+  padding: 0 6px;
+}
+.actions #open-details {
+  flex: 1.25;
+  color: var(--codex);
+  border-color: color-mix(in srgb, var(--codex) 52%, var(--line));
+  white-space: nowrap;
+  font-weight: 650;
+}
+@media (max-width: 360px) {
+  .actions button { padding-inline: 3px; font-size: 11px; }
 }
 
 .resize-grip {

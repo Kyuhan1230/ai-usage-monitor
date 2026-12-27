@@ -98,6 +98,7 @@ async function main() {
         limits: { five_hour: { remaining_percent: 100 }, weekly: { remaining_percent: 100 }, seven_day: { remaining_percent: 100 } } };
       const snapshot = () => ({
         hiddenProviders: hidden(),
+        monitoring: {enabled:window.__monitor !== false},
         providers: { codex: { authState: "authenticated" }, claude: { authState: "authenticated" } },
         codex: tool, claude: tool,
         capture: { codexFreshnessMs: 600000, claudeFreshnessMs: 600000 },

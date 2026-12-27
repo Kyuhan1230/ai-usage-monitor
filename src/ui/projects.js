@@ -12,7 +12,7 @@
     read: t("파일 읽기", "Reading"), search: t("검색", "Search"),
     chat: t("대화", "Conversation"), other: t("기타 도구", "Other tools"),
   };
-  const query = {provider: "all", group: "directory", days: 0, directory: null, onlyFlagged: false,
+  const query = {provider: "all", group: "directory", days: 7, directory: null, onlyFlagged: false,
     projectPage: 0, taskPage: 0, reveal: false, search: ""};
   let revision = 0;
   let busy = false;
@@ -30,6 +30,8 @@
     return el;
   }
 
+  let mode = "savings";
+  const savings = window.tokenSavings({t, n, time, node});
   const review = window.usageReview({query, t, n, english, time, node, folder});
   const scopes = {
     directory: [t("디렉터리", "Directory"), "directories", t("작업 당시 폴더별로 모았습니다.", "Working folder at the time of each task.")],
@@ -181,6 +183,7 @@
 
   function clear(message) {
     review.reset();
+    savings.clear(message);
     last = "";
     $("project-summary").textContent = "";
     $("project-status").textContent = message;
@@ -197,6 +200,10 @@
       clear(monitoring
         ? t("로컬 세션을 집계하고 있습니다.", "Indexing local sessions.")
         : t("지금 다시 계산을 누르거나 자동 갱신을 켜세요.", "Recalculate now or enable auto-refresh."));
+      return;
+    }
+    if (mode === "savings") {
+      savings.render(report);
       return;
     }
     if (!report.projectCount) {
@@ -235,6 +242,8 @@
   }
 
   function error() {
+    monitoring=false;
+    refreshControl();
     revision++;
     clear(t("프로젝트 기록을 읽지 못했습니다. 잠시 후 자동으로 다시 확인합니다.", "Could not load projects. Retrying automatically."));
   }
@@ -242,7 +251,7 @@
   // Coalesce change events. Ignore a response after a scope or privacy change.
   async function load() {
     revision++;
-    if ($("projects-view").hidden) return;
+    if (mode === "models") return;
     pending = true;
     if (busy) return;
     busy = true;
@@ -251,7 +260,10 @@
         pending = false;
         const ticket = revision;
         try {
-          const report = await window.usageApp.projectUsage({...query});
+          const request = mode === "savings"
+            ? {...query, savings:true, directory:null, onlyFlagged:false, reveal:false, search:""}
+            : {...query};
+          const report = await window.usageApp.projectUsage(request);
           if (ticket === revision) render(report);
         } catch (_) {
           if (ticket === revision) error();
@@ -270,8 +282,15 @@
     select(null);
   }
 
+  function refreshControl(){
+    const auto = mode === "savings" && monitoring;
+    $("auto-local").hidden = !auto;
+    $("refresh").hidden = auto;
+    if (auto) $("auto-local").textContent=t("자동 갱신 중","Auto-refresh on");
+  }
   function update(provider, snapshot) {
     monitoring = Boolean(snapshot.monitoring?.enabled);
+    refreshControl();
     const hidden = JSON.stringify(snapshot.hiddenProviders || []);
     if (query.provider !== provider || hidden !== visibility) {
       query.provider = provider;
@@ -282,19 +301,21 @@
     }
   }
 
-  function showProjects(show) {
-    $("show-projects").setAttribute("aria-pressed", String(show));
-    $("show-models").setAttribute("aria-pressed", String(!show));
-    $("projects-view").hidden = !show;
-    $("models-view").hidden = show;
-    $("period").hidden = !show;
-    if (!show) {
-      pending = false;
-      query.reveal = $("reveal-paths").checked = false;
-      query.search = $("project-search").value = "";
-      clear("");
+  function showView(next) {
+    if (next === mode) return;
+    mode = next;
+    refreshControl();
+    for (const view of ["savings","projects","models"]) {
+      $("show-"+view).setAttribute("aria-pressed", String(view===next));
+      $(view+"-view").hidden = view !== next;
     }
-    load();
+    $("period").hidden = next === "models";
+    document.querySelector(".fine-print").hidden = next === "savings";
+    pending = false;
+    clearTimeout(debounce);
+    query.reveal = $("reveal-paths").checked = false;
+    query.search = $("project-search").value = "";
+    reset();
   }
   function scopeLabels() {
     for (const button of $("scope-picker").children) {
@@ -319,8 +340,9 @@
     };
   }
   scopeLabels();
-  $("show-projects").onclick = () => showProjects(true);
-  $("show-models").onclick = () => showProjects(false);
+  for (const view of ["savings","projects","models"]) {
+    $("show-"+view).onclick = () => showView(view);
+  }
   $("period").onchange = (event) => { query.days = Number(event.target.value); reset(); };
   $("reveal-paths").onchange = (event) => {
     query.reveal = event.target.checked;

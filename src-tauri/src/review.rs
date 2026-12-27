@@ -77,6 +77,39 @@ impl<'a> Bucket<'a> {
     }
 }
 
+fn instructions(group: Group, english: bool, rows: &[String]) -> String {
+    let dimension = match group {
+        Group::Directory => "folder",
+        Group::Project => "project",
+        Group::Session => "session",
+    };
+    let lang = if english { "English" } else { "Korean" };
+    format!(
+        "{lang}. No tools. Per {dimension} give one short line: ID, likely waste and fix. Say if unclear. No cost claims.\nG: fresh cached output. Subrows are flagged samples: W empty waits, R identical calls, E errors, L inputs >=200k, I fresh/output.\n{}",
+        rows.join("\n")
+    )
+}
+fn signals(task: &Task) -> String {
+    let mut signals = Vec::new();
+    let [repeat, error, large] = task.signals();
+    if task.activity.idle >= 3 {
+        signals.push(format!("W{}", task.activity.idle));
+    }
+    if repeat {
+        signals.push(format!("R{}", task.activity.repeat));
+    }
+    if error {
+        signals.push(format!("E{}", task.activity.errors));
+    }
+    if task.long_inputs >= 5 {
+        signals.push(format!("L{}", task.long_inputs));
+    }
+    if large {
+        signals.push(format!("I{}/{}", task.uncached, task.output));
+    }
+    signals.join(" ")
+}
+
 pub struct Draft {
     id: u64,
     created: Instant,
@@ -146,29 +179,25 @@ impl Books {
                 return Err("expired".into());
             }
             let alias = format!("G{}", i + 1);
-            let mut samples = Vec::new();
+            send.push(format!(
+                "{alias} {} {} {}",
+                b.sum.fresh_input, b.sum.cache_read, b.sum.output
+            ));
             let mut labels = Vec::new();
             for (j, row) in b.sample.iter().enumerate() {
                 let mut metrics = Metrics::default();
                 metrics.include(row.task);
                 let id = format!("{alias}.{}", j + 1);
-                samples.push(json!({"id":id,"provider":row.provider,"stats":metrics}));
+                if row.task.flagged() {
+                    send.push(format!("{id} {} {}", row.provider, signals(row.task)));
+                }
                 labels.push(json!({"id":id,"at":row.task.at,"date":row.task.date,"number":row.task.number,
                     "provider":row.provider,"session":row.session.get(..6).unwrap_or_default(),"stats":metrics}));
             }
-            send.push(json!({"group":alias,"stats":b.sum,"samples":samples}));
+
             local.push(json!({"id":alias,"name":b.name,"stats":b.sum,"tasks":labels}));
         }
-        let dimension = match s.group {
-            Group::Directory => "working directory",
-            Group::Project => "project (initial working folder)",
-            Group::Session => "session",
-        };
-        let lang = if s.english { "English" } else { "Korean" };
-        let prompt = format!(
-            "Only analyze the aggregate data below. Answer in {lang} in up to 350 words. No tools, files, searches or code changes. For each {dimension} explain potential waste with its group and sample IDs. Rank the two best changes and give a measurable follow-up. State uncertainty if evidence is weak. Groups are disjoint. Samples are a subset (up to 3 per group, flagged first then largest), never add them to totals. Tokens include cached inputs. Distinguish fresh input, cache and output. Never infer money, guaranteed savings or exact waste. maxIdentical is the highest number of identical tool inputs in one task. emptyWaits are waits with no result. nextAfterEmpty is subsequent usage, not waste. longInputs counts Codex inputs >=200000. Flags are hints.\n{}",
-            Value::Array(send)
-        );
+        let prompt = instructions(s.group, s.english, &send);
         let id = SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let view = json!({"id":id,"prompt":prompt,"groups":local});
         Ok((
