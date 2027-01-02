@@ -35,6 +35,7 @@ const setupSummary = document.getElementById("setup-summary");
 const providerSelectionStatus = document.getElementById("provider-selection-status");
 const themeSelect = document.getElementById("theme-select");
 const languageSelect = document.getElementById("language-select");
+const preferredTool = (snapshot) => ["claude", "cursor"].includes(snapshot?.taskbarProvider) ? snapshot.taskbarProvider : "codex";
 const taskbarProviderSelect = document.getElementById("taskbar-provider-select");
 
 let latestSnapshot = null;
@@ -290,7 +291,7 @@ function render(snapshot) {
     ? "첫 설정을 마치고 사용량 화면을 엽니다."
     : latestView.incompleteMessage;
   renderVisibility(snapshot);
-  taskbarProviderSelect.value = snapshot.taskbarProvider === "claude" ? "claude" : "codex";
+  taskbarProviderSelect.value = preferredTool(snapshot);
   completeButton.hidden = Boolean(setup.onboardingComplete);
   laterButton.hidden = Boolean(setup.onboardingComplete);
 }
@@ -488,7 +489,7 @@ taskbarProviderSelect.addEventListener("change", async () => {
     actionMessage.dataset.kind = "ok";
     actionMessage.textContent = "작업표시줄 표시 설정을 저장했습니다.";
   } catch (_error) {
-    taskbarProviderSelect.value = latestSnapshot && latestSnapshot.taskbarProvider === "claude" ? "claude" : "codex";
+    taskbarProviderSelect.value = preferredTool(latestSnapshot);
     actionMessage.dataset.kind = "error";
     actionMessage.textContent = "작업표시줄 표시 설정을 저장하지 못했습니다.";
   } finally {
@@ -505,7 +506,7 @@ window.usageApp.watchUsage((snapshot) => {
   if (!activityMonitoring.disabled) renderMonitoring(snapshot.monitoring);
   renderVisibility(latestSnapshot);
   if (!taskbarProviderSelect.disabled) {
-    taskbarProviderSelect.value = snapshot.taskbarProvider === "claude" ? "claude" : "codex";
+    taskbarProviderSelect.value = preferredTool(snapshot);
   }
 }, { initial: false });
 document.getElementById("open-details").addEventListener("click", () => window.usageApp.openDetails());

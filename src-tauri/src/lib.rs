@@ -1,6 +1,7 @@
 mod activity;
 mod analytics;
 mod collector;
+mod cursor_usage;
 mod datetime;
 mod hook;
 mod monitor;
@@ -224,29 +225,43 @@ fn update_hidden_provider(provider: &str, hidden: bool) -> Result<Vec<String>, S
 
 fn taskbar_preferred_provider() -> &'static str {
     let preferences = read_json(&data_dir().join("preferences.json"));
-    if preferences
+    match preferences
         .as_ref()
         .and_then(|value| value.get("taskbarProvider"))
         .and_then(Value::as_str)
-        == Some("claude")
     {
-        "claude"
-    } else {
-        "codex"
+        Some("cursor") => "cursor",
+        Some("claude") => "claude",
+        _ => "codex",
     }
 }
 
 fn snapshot_value(app: &AppHandle) -> Value {
+    let mut snapshot = usage_snapshot(app, true);
+    let state = app.state::<RuntimeState>();
+    let window = state.window.lock().expect("window state lock").clone();
+    snapshot["details"] =
+        json!({"running": app.get_webview_window("details").is_some(), "mode": "embedded"});
+    snapshot["monitoring"] = monitoring_snapshot();
+    snapshot["window"] = json!({"alwaysOnTop":window.always_on_top,"opacity":window.opacity});
+    snapshot["launchAtLogin"] = json!(launch_at_login());
+    snapshot
+}
+
+fn usage_snapshot(app: &AppHandle, detailed: bool) -> Value {
     let state = app.state::<RuntimeState>();
     let directory = data_dir();
     let codex = read_json(&directory.join("status.json"));
     let claude = read_json(&directory.join("claude-status.json"));
-    let mut analytics = read_json(&directory.join("analytics.json"));
+    let mut analytics = if detailed {
+        read_json(&directory.join("analytics.json"))
+    } else {
+        None
+    };
     if let Some(report) = analytics.as_mut() {
         analytics::expire_forecasts(report, crate::datetime::now_ms());
     }
     let hidden = hidden_providers();
-    let window = state.window.lock().expect("window state lock").clone();
     let refresh = state.refresh.lock().expect("refresh state lock").clone();
     let provider_auth = state
         .provider_auth
@@ -255,9 +270,7 @@ fn snapshot_value(app: &AppHandle) -> Value {
         .clone();
     json!({
         "capturedAt": crate::datetime::iso(time::OffsetDateTime::now_utc()),
-        "details": {"running": app.get_webview_window("details").is_some(), "mode": "embedded"},
         "capture": {"mode":"local_and_on_demand", "codexFreshnessMs":STATUS_FRESHNESS_MS, "claudeFreshnessMs":STATUS_FRESHNESS_MS},
-        "monitoring": monitoring_snapshot(),
         "refresh": refresh,
         "analytics": analytics,
         "codex": {
@@ -277,9 +290,7 @@ fn snapshot_value(app: &AppHandle) -> Value {
             "claude": {"authState": cached_auth_state(&provider_auth.claude), "hidden": hidden.iter().any(|name| name == "claude")}
         },
         "hiddenProviders": hidden,
-        "taskbarProvider": taskbar_preferred_provider(),
-        "window": {"alwaysOnTop":window.always_on_top,"opacity":window.opacity},
-        "launchAtLogin": launch_at_login()
+        "taskbarProvider": taskbar_preferred_provider()
     })
 }
 
@@ -590,6 +601,18 @@ async fn project_usage(
     })
     .await
     .map_err(|_| "프로젝트 집계를 읽지 못했습니다.")?
+}
+
+#[tauri::command]
+async fn taskbar_snapshot(
+    window: WebviewWindow,
+    app: AppHandle,
+    detailed: bool,
+) -> Result<Value, String> {
+    require_window(&window, &["taskbar-widget"])?;
+    tauri::async_runtime::spawn_blocking(move || usage_snapshot(&app, detailed))
+        .await
+        .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -1182,8 +1205,8 @@ fn set_taskbar_provider(
     app: AppHandle,
     provider: String,
 ) -> Result<String, String> {
-    require_window(&window, &["setup"])?;
-    if provider != "codex" && provider != "claude" {
+    require_window(&window, &["setup", "taskbar-widget"])?;
+    if !matches!(provider.as_str(), "codex" | "claude" | "cursor") {
         return Err(format!("알 수 없는 공급자입니다: {provider}"));
     }
     let _guard = PREFERENCES_LOCK.lock().map_err(|error| error.to_string())?;
@@ -1267,6 +1290,17 @@ fn taskbar_usage() -> Value {
     json!({"providers": usages, "light": light})
 }
 
+fn open_primary(app: &AppHandle) {
+    if taskbar_widget::uses_menu()
+        && let Some(widget) = app.get_webview_window("taskbar-widget")
+        && widget.is_visible().unwrap_or(false)
+        && widget.emit("open-taskbar-menu", ()).is_ok()
+    {
+        return;
+    }
+    show_window_on_worker(app.clone(), "compact".into());
+}
+
 fn build_tray(app: &tauri::App) -> tauri::Result<()> {
     let compact = MenuItem::with_id(app, "compact", "사용량 요약", true, None::<&str>)?;
     let insights = MenuItem::with_id(app, "insights", "사용량 인사이트", true, None::<&str>)?;
@@ -1314,7 +1348,7 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
                     ..
                 }
             ) {
-                show_window_on_worker(tray.app_handle().clone(), "compact".to_string());
+                open_primary(tray.app_handle());
             }
         });
     if let Some(icon) = app.default_window_icon() {
@@ -1335,12 +1369,11 @@ pub fn run() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            let label = if onboarding_complete() {
-                "compact"
+            if onboarding_complete() {
+                open_primary(app);
             } else {
-                "setup"
-            };
-            show_window_on_worker(app.clone(), label.to_string());
+                show_window_on_worker(app.clone(), "setup".into());
+            }
         }))
         .manage(RuntimeState::default())
         .manage(update::UpdateRuntime::default())
@@ -1372,6 +1405,10 @@ pub fn run() {
             }
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
+                if window.label() == "taskbar-widget" {
+                    let _ = window.emit("collapse-taskbar-menu", ());
+                    return;
+                }
                 if window.label() == "update" {
                     if update::installation_in_progress(window.app_handle()) {
                         return;
@@ -1384,6 +1421,9 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             snapshot,
             taskbar_usage,
+            taskbar_snapshot,
+            taskbar_widget::set_taskbar_region,
+            cursor_usage::cursor_limits,
             refresh_snapshot,
             project_usage,
             prepare_usage_review,

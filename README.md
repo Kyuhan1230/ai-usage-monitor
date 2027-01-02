@@ -134,7 +134,15 @@ Enable **More → Auto-refresh** to follow local session changes. The summary, t
 
 When you reopen the app, the summary can use cached totals first. Opening **Save tokens** loads task details. If the page is empty, check the provider and date range, then look for local session records in `~/.codex/sessions` or `~/.claude/projects`. With auto-refresh off, use the manual control to recalculate. An installed Claude statusLine hook can still deliver updates.
 
-The widget on the primary monitor's horizontal taskbar shows the lowest remaining limit for each visible tool. When both are shown, they appear side by side. Setup lets you choose their order. When only one is shown, it uses the full widget size. Hover over the tray icon to see the visible tools' limits. Stale values and failed refreshes are indicated.
+### Taskbar menu
+
+Hover over the percentage beside the notification area. The number expands into a menu with remaining limits, the next reset and today's tokens. Hover over a tool to preview it. Click a tool or quota to keep it on the taskbar. Pin the menu to keep it open, or press **Esc** to close it. **R** refreshes the current reading. Press **Shift** while clicking the percentage to preview three tools with sample data.
+
+![Taskbar menu opening from the percentage, switching tools and folding back into the taskbar. Sample data.](docs/images/taskbar-menu.gif)
+
+The menu works on the primary horizontal taskbar and hides behind full-screen apps. It follows Windows' reduced motion setting. Use the tray's right-click menu to open the separate summary. To use the previous side-by-side widget, exit the app and start it with `--plain-taskbar`.
+
+**Cursor is optional.** Set **Cursor Settings → Agents → Usage Summary** to **Always** and return to chat. In the taskbar menu, open **Tools → Link Cursor**. While linked, the app checks the visible Usage indicator about every 30 seconds. The active model updates one pool. Open **Plan & Usage** to refresh both together. A saved value keeps its own timestamp. Unsupported layouts, a closed editor or an ambiguous model can prevent a fresh reading. You can also enter the remaining percentage or import a usage CSV locally. CSV totals do not determine subscription limits.
 
 <details>
 <summary><strong>Setup and connection checks</strong></summary>

@@ -1,3 +1,86 @@
+pub fn uses_menu() -> bool {
+    cfg!(windows) && !std::env::args().any(|arg| arg == "--plain-taskbar")
+}
+
+// The resting button occupies the existing physical tray slot. Extra pixels
+// above it are clipped by the native window region until the menu opens.
+#[cfg(any(windows, test))]
+fn menu_bounds(
+    slot: (i32, i32, u32, u32),
+    scale: f64,
+    desktop: (i32, i32, u32, u32),
+) -> (i32, i32, u32, u32) {
+    let (left, top, w, h) = desktop;
+    // Reserve 104 logical pixels for the provider selector. The WebView
+    // excludes it from the native hit region when only one tool is visible.
+    let width = ((456.0 * scale).round() as u32).min(w);
+    let extra = (394.0 * scale).round() as u32;
+    let height = (extra + slot.3).min(h);
+    let x = slot.0 + slot.2 as i32 - width as i32;
+    let y = slot.1 - extra as i32;
+    if y < top || x < left {
+        // On a top taskbar there is no space to expand upwards.
+        return (
+            left + (w - width) as i32,
+            top + (h - height) as i32,
+            width,
+            height,
+        );
+    }
+    (x, y, width, height)
+}
+
+// Clip both painting and input. SetWindowRgn is called only when the
+// footprint changes, never for the individual frames of the animation.
+#[tauri::command]
+pub fn set_taskbar_region(
+    window: tauri::WebviewWindow,
+    rects: Vec<[i32; 4]>,
+) -> Result<(), String> {
+    if window.label() != "taskbar-widget"
+        || !uses_menu()
+        || !(1..=2).contains(&rects.len())
+        || rects.iter().any(|[x, y, right, bottom]| {
+            *x < 0 || *y < 0 || x >= right || y >= bottom || *right > 8192 || *bottom > 8192
+        })
+    {
+        return Err("Invalid taskbar region".into());
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::Graphics::Gdi::{
+            CombineRgn, CreateRectRgn, DeleteObject, RGN_OR, SetWindowRgn,
+        };
+        let hwnd = window.hwnd().map_err(|error| error.to_string())?;
+        // SAFETY: all handles are used locally. Windows owns the combined
+        // region after a successful SetWindowRgn, otherwise we must free it.
+        unsafe {
+            let region = CreateRectRgn(0, 0, 0, 0);
+            if region.0.is_null() {
+                return Err("Could not allocate taskbar region".into());
+            }
+            for [x, y, right, bottom] in rects {
+                let part = CreateRectRgn(x, y, right, bottom);
+                if part.0.is_null() {
+                    let _ = DeleteObject(region.into());
+                    return Err("Could not allocate taskbar part".into());
+                }
+                let result = CombineRgn(Some(region), Some(region), Some(part), RGN_OR);
+                let _ = DeleteObject(part.into());
+                if result.0 == 0 {
+                    let _ = DeleteObject(region.into());
+                    return Err("Could not combine taskbar parts".into());
+                }
+            }
+            if SetWindowRgn(hwnd, Some(region), true) == 0 {
+                let _ = DeleteObject(region.into());
+                return Err("Could not apply taskbar region".into());
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(any(windows, test))]
 fn widget_width(hidden: &[String]) -> i32 {
     if ["codex", "claude"]
@@ -86,29 +169,35 @@ pub fn start(app: tauri::AppHandle) {
     use windows::core::{PCWSTR, w};
 
     std::thread::spawn(move || {
-        let window = match WebviewWindowBuilder::new(
-            &app,
-            "taskbar-widget",
-            WebviewUrl::App("taskbar.html".into()),
-        )
-        .title("AI usage")
-        .inner_size(116.0, 40.0)
-        .decorations(false)
-        .transparent(true)
-        .always_on_top(true)
-        .skip_taskbar(true)
-        .resizable(false)
-        .focused(false)
-        .visible(false)
-        .build()
-        {
-            Ok(window) => window,
-            Err(error) => {
-                eprintln!("taskbar widget: {error}");
-                return;
-            }
+        let menu = uses_menu();
+        let page = if menu {
+            "taskbar-menu.html"
+        } else {
+            "taskbar.html"
         };
-        let _ = window.set_ignore_cursor_events(true);
+        let window =
+            match WebviewWindowBuilder::new(&app, "taskbar-widget", WebviewUrl::App(page.into()))
+                .title("AI usage")
+                .inner_size(116.0, 40.0)
+                .decorations(false)
+                .transparent(true)
+                .shadow(false)
+                .always_on_top(true)
+                .skip_taskbar(true)
+                .resizable(false)
+                .focused(false)
+                .visible(false)
+                .build()
+            {
+                Ok(window) => window,
+                Err(error) => {
+                    eprintln!("taskbar widget: {error}");
+                    return;
+                }
+            };
+        if !menu {
+            let _ = window.set_ignore_cursor_events(true);
+        }
         let mut shown = false;
         let mut last_bounds = None;
         loop {
@@ -151,9 +240,33 @@ pub fn start(app: tauri::AppHandle) {
                             tray_rect.right,
                             tray_rect.bottom,
                         ),
-                        widget_width(&crate::hidden_providers()),
+                        if menu {
+                            116
+                        } else {
+                            widget_width(&crate::hidden_providers())
+                        },
                     )
                 })
+            };
+            // A missing slot also means fullscreen. Never put a fallback
+            // menu over a game or an Explorer restart.
+            let bounds = if menu {
+                bounds.and_then(|slot| {
+                    let monitor = app.primary_monitor().ok().flatten()?;
+                    let area = monitor.work_area();
+                    Some(menu_bounds(
+                        slot,
+                        monitor.scale_factor(),
+                        (
+                            area.position.x,
+                            area.position.y,
+                            area.size.width,
+                            area.size.height,
+                        ),
+                    ))
+                })
+            } else {
+                bounds
             };
             if let Some((x, y, width, height)) = bounds {
                 if last_bounds != Some((x, y, width, height)) {
@@ -222,6 +335,20 @@ pub fn start(_app: tauri::AppHandle) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn menu_stays_aligned_to_the_physical_slot_at_different_dpi() {
+        let slot = (2178, 1396, 116, 40);
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            let (x, y, width, height) = menu_bounds(slot, scale, (0, 0, 2560, 1392));
+            assert_eq!(x + width as i32, slot.0 + slot.2 as i32);
+            assert_eq!(y + height as i32, slot.1 + slot.3 as i32);
+        }
+        assert_eq!(
+            menu_bounds((1200, 4, 116, 40), 1.0, (0, 48, 1920, 1032)),
+            (1464, 646, 456, 434)
+        );
+    }
 
     #[cfg(windows)]
     #[test]
