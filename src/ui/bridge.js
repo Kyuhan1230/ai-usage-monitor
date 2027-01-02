@@ -19,7 +19,7 @@ function openInsights(provider = null) {
 
 // Events are invalidations only. Read the local snapshot once for a burst of events,
 // and discard any response superseded while the IPC call was in flight.
-function watchUsage(render, { button, onError, interval = 30000, initial = true } = {}) {
+function watchUsage(render, { button, onError, interval = 30000, initial = true, load } = {}) {
   let pending = null;
   let dirty = false;
   let collecting = false;
@@ -40,9 +40,9 @@ function watchUsage(render, { button, onError, interval = 30000, initial = true 
         while (dirty) {
           dirty = false;
           try {
-            const snapshot = await window.usageApp.snapshot();
+            const snapshot = await (load || window.usageApp.snapshot)();
             if (!dirty) {
-              busy(collecting || snapshot.refresh?.state === "running");
+              busy(collecting || snapshot?.refresh?.state === "running");
               render(snapshot);
             }
           } catch (_error) {
@@ -87,6 +87,11 @@ function watchUsage(render, { button, onError, interval = 30000, initial = true 
 
 window.usageApp = {
   watchUsage,
+  taskbarSnapshot: (detailed) => invoke("taskbar_snapshot", { detailed }),
+  cursorLimits: () => invoke("cursor_limits"),
+  setTaskbarRegion: (rects) => invoke("set_taskbar_region", { rects }),
+  onOpenTaskbar: (callback) => window.__TAURI__.event.listen("open-taskbar-menu", callback),
+  onCollapseTaskbar: (callback) => window.__TAURI__.event.listen("collapse-taskbar-menu", callback),
   snapshot: () => invoke("snapshot"),
   projectUsage: (query) => invoke("project_usage", { query }),
   prepareReview: (selection) => invoke("prepare_usage_review", { selection }),

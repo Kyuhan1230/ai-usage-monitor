@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AI usage</title>
+  <script src="theme.js"></script>
+  <script src="language.js"></script>
+  <link rel="stylesheet" href="theme.css">
+  <link rel="stylesheet" href="taskbar-menu.css">
+</head>
+<body data-no-translate>
+  <main id="meter" data-level="stale">
+    <svg id="skin" width="100%" height="100%" aria-hidden="true"><path id="shape"/></svg>
+    <button id="trigger" type="button" aria-expanded="false" aria-controls="panel">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg>
+    </button>
+    <div id="mark" aria-hidden="true"><i></i><i></i><i></i></div>
+    <div id="number" aria-hidden="true"><b id="amount">—</b><span id="suffix"></span></div>
+    <section id="panel" inert>
+      <nav id="providers" inert>
+        <div id="selection"></div>
+      </nav>
+      <div id="reading">
+        <header>
+          <strong id="name"></strong>
+          <span id="period"></span>
+          <button class="icon" type="button" id="settings" aria-controls="sources">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h3m6 0h9M3 17h9m6 0h3"/><circle cx="9" cy="7" r="3"/><circle cx="15" cy="17" r="3"/></svg>
+          </button>
+          <button type="button" id="leave-demo" hidden></button>
+          <button class="icon" type="button" id="pin" aria-pressed="false">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 3h10v3l-2 1v5l4 3v1H5v-1l4-3V7L7 6zM12 16v6"/></svg>
+          </button>
+          <button class="icon" type="button" id="refresh">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 10a9 9 0 0 0-15-5L3 8m0-5v5h5m-5 6a9 9 0 0 0 15 5l3-3m0 5v-5h-5"/></svg>
+          </button>
+        </header>
+        <div id="status"><div id="outlook" role="status"></div><small id="checked"></small></div>
+        <div id="scale" aria-hidden="true"><div></div></div>
+        <div id="quotas" role="group"></div>
+        <div id="details">
+          <div id="highlight"></div>
+          <button type="button" id="reset">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 11a9 9 0 1 1 2.3 7M3 6v5h5M12 7v5l3.5 2"/></svg>
+          </button>
+          <button type="button" id="rate">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 13h5l3-9 4 16 3-9 2 2h3"/></svg>
+          </button>
+          <button type="button" id="tokens">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m3 7 9-4 9 4-9 4zM3 12l9 4 9-4M3 17l9 4 9-4"/></svg>
+          </button>
+        </div>
+        <footer id="shortcuts">
+          <button type="button" id="insights">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20V4m0 16h16M8 13l4-5 4 3 4-6"/></svg>
+            <span></span>
+          </button>
+          <button type="button" id="detail-view">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v14H4zM4 10h16m-10 0v9"/></svg>
+            <span></span>
+          </button>
+          <button type="button" id="manage" hidden></button>
+        </footer>
+      </div>
+      <form id="sources" inert>
+        <header>
+          <strong id="sources-title"></strong>
+          <button class="icon" type="button" id="back">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>
+          </button>
+        </header>
+        <div id="windows">
+          <button id="setup" type="button"></button>
+          <button id="compact" type="button"></button>
+        </div>
+        <p id="source-note"></p>
+        <div id="link-options">
+          <strong>Cursor</strong>
+          <button type="button" id="link-cursor"></button>
+          <button type="button" id="unlink-cursor" hidden></button>
+        </div>
+        <p id="link-hint" role="status"></p>
+        <div id="manual">
+          <label for="remaining" id="cursor-label"></label>
+          <div id="fields">
+            <div><input id="remaining" type="number" min="0" max="100" step="1" placeholder="0–100">%</div>
+            <button type="button" id="import"></button>
+            <input id="csv" type="file" accept=".csv,text/csv" hidden>
+          </div>
+          <div id="report" role="status"></div>
+          <div id="actions">
+            <button id="remove" type="button"></button>
+            <button id="save" type="submit"></button>
+          </div>
+        </div>
+        <div id="linked-info" hidden></div>
+        <div id="secondary">
+        <button id="demo" type="button">
+          <span id="demo-title"></span>
+          <span class="swatches" aria-hidden="true"><i></i><i></i><i></i></span>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+        </button>
+        </div>
+      </form>
+      <div id="toast" role="status" hidden></div>
+    </section>
+  </main>
+  <template id="tool">
+    <button type="button">
+      <span class="gauge">
+        <svg viewBox="0 0 56 56" aria-hidden="true">
+          <path d="M13 46.73a24 24 0 1 1 30 0"/>
+          <path d="M13 46.73a24 24 0 1 1 30 0" pathLength="100"/>
+        </svg>
+        <b></b>
+      </span>
+      <span class="pool-pair" hidden>
+        <span><small></small><b></b><i></i></span>
+        <span><small></small><b></b><i></i></span>
+      </span>
+      <span class="tool-name"></span>
+    </button>
+  </template>
+  <template id="line"><span class="line"><span></span><b></b></span></template>
+  <script src="bridge.js"></script>
+  <script src="provider-view.js"></script>
+  <script src="taskbar-data.js"></script>
+  <script src="taskbar-motion.js"></script>
+  <script src="taskbar-menu.js"></script>
+</body>
+</html>
